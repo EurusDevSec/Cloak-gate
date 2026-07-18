@@ -1,0 +1,118 @@
+# ---------------------------------------------------------------------------
+# Docker Compose cho Cloak Gate (R14 — Đóng gói Docker).
+#
+# Khai báo BỐN dịch vụ, mỗi dịch vụ có tên định danh duy nhất và image tương
+# ứng (R14.1):
+#   - api_gateway   : API_Gateway (build từ Dockerfile) — FastAPI + uvicorn.
+#   - redis         : Redis — semantic cache & lưu trạng thái.
+#   - vector_db     : Vector_DB (Qdrant) — lưu embedding cho RAG.
+#   - message_broker: message broker (RabbitMQ) — hàng đợi tóm tắt context.
+#
+# - Volume bền vững riêng cho Redis và Qdrant để dữ liệu sống sót qua restart
+#   (R14.3).
+# - Healthcheck cho Redis, Qdrant, RabbitMQ; API_Gateway chỉ khởi động sau khi
+#   cả ba đạt trạng thái healthy (depends_on ... condition: service_healthy)
+#   (R14.4).
+# - Chính sách restart tự động, tối đa 3 lần liên tiếp (R14.5).
+# - API_Gateway sẵn sàng nhận request trên cổng được cấu hình (APP_PORT, mặc
+#   định 8000) (R14.2).
+# ---------------------------------------------------------------------------
+
+services:
+  api_gateway:
+    container_name: cloak-gate-api-gateway
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cloak-gate/api-gateway:latest
+    environment:
+      # Cổng lắng nghe được cấu hình của API_Gateway (R14.2).
+      APP_PORT: ${APP_PORT:-8000}
+      # Điểm kết nối tới các dịch vụ phụ thuộc (dùng tên service nội bộ).
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://vector_db:6333
+      RABBITMQ_URL: amqp://guest:guest@message_broker:5672//
+    ports:
+      # Ánh xạ cổng host -> container để client bên ngoài truy cập được.
+      - "${APP_PORT:-8000}:${APP_PORT:-8000}"
+    depends_on:
+      # Chỉ khởi động sau khi cả ba phụ thuộc đạt trạng thái healthy (R14.4).
+      redis:
+        condition: service_healthy
+      vector_db:
+        condition: service_healthy
+      message_broker:
+        condition: service_healthy
+    # Tự khởi động lại khi lỗi, tối đa 3 lần liên tiếp (R14.5).
+    restart: on-failure:3
+    deploy:
+      restart_policy:
+        condition: on-failure
+        max_attempts: 3
+
+  redis:
+    container_name: cloak-gate-redis
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      # Volume bền vững riêng cho Redis (R14.3).
+      - redis_data:/data
+    healthcheck:
+      # Healthcheck cho Redis (R14.4).
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: on-failure:3
+    deploy:
+      restart_policy:
+        condition: on-failure
+        max_attempts: 3
+
+  vector_db:
+    container_name: cloak-gate-vector-db
+    image: qdrant/qdrant:v1.9.0
+    volumes:
+      # Volume bền vững riêng cho Qdrant (R14.3).
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      # Healthcheck cho Vector_DB/Qdrant qua cổng HTTP 6333 (R14.4).
+      # Image Qdrant có bash nhưng không có curl/wget, nên kiểm tra bằng /dev/tcp.
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure:3
+    deploy:
+      restart_policy:
+        condition: on-failure
+        max_attempts: 3
+
+  message_broker:
+    container_name: cloak-gate-message-broker
+    image: rabbitmq:3.13-management-alpine
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      # Healthcheck cho message broker/RabbitMQ (R14.4).
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    restart: on-failure:3
+    deploy:
+      restart_policy:
+        condition: on-failure
+        max_attempts: 3
+
+# Volume bền vững cho dữ liệu sống sót qua restart (R14.3).
+volumes:
+  redis_data:
+    name: cloak-gate-redis-data
+  qdrant_data:
+    name: cloak-gate-qdrant-data
+  rabbitmq_data:
+    name: cloak-gate-rabbitmq-data

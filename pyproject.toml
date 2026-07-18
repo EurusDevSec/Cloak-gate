@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cloak-gate"
+version = "0.1.0"
+description = "Middleware tương thích chuẩn OpenAI: rate-limit-aware routing, fallback, semantic cache, prompt compression, RAG."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "litellm>=1.40",
+    "redis>=5.0",
+    "qdrant-client>=1.9",
+    "celery>=5.3",
+    "pydantic>=2.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "hypothesis>=6.100",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+python_files = ["test_*.py", "*_test.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = "-ra -q"
+asyncio_mode = "auto"
+# Hypothesis được cấu hình qua profile trong tests/conftest.py
+# (tối thiểu 100 iterations, xem tasks.md).

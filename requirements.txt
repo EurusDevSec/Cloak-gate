@@ -1,0 +1,8 @@
+# Runtime dependencies cho Cloak Gate (xem pyproject.toml là nguồn chính).
+fastapi>=0.110
+uvicorn[standard]>=0.29
+litellm>=1.40
+redis>=5.0
+qdrant-client>=1.9
+celery>=5.3
+pydantic>=2.6

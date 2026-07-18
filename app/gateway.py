@@ -1,0 +1,475 @@
+"""API_Gateway — cổng API tương thích chuẩn OpenAI (R1).
+
+Thành phần lõi dựa trên FastAPI, expose các endpoint tương thích OpenAI và điều
+phối các bước đầu của pipeline theo đúng thứ tự thiết kế:
+
+    Auth_Middleware (R2)  ->  Schema_Validator (R1)  ->  kiểm tra model mapping
+    (R1.8/R15.3)  ->  Pipeline (Router/Provider — được tiêm vào ở task sau).
+
+Endpoints (R1):
+- ``POST /v1/chat/completions`` — chat completions, hỗ trợ ``stream`` (R1.1, R1.4, R1.5).
+- ``POST /v1/embeddings``       — tạo embedding (R1.2).
+- ``GET  /v1/models``           — danh sách model khả dụng (R1.3).
+- ``GET  /metrics``             — Prometheus exposition format (R11.1).
+
+Mọi phản hồi lỗi đều đi qua Error_Mapper để tuân đúng định dạng lỗi OpenAI và
+đính kèm ``request_id`` (R15). Trên các route ``/v1/*``, Auth_Middleware chạy
+trước mọi logic nghiệp vụ: xác thực thất bại trả 401 và KHÔNG chuyển tiếp request
+(R2.1–2.3); vượt hạn mức Virtual_Key trả 429 (R2.6).
+
+Lời gọi Provider thực tế (Router/pipeline) chưa được triển khai (task 6+/13+),
+nên được mô hình hóa bằng một phụ thuộc tiêm vào (``RequestPipeline``). Mặc định
+là ``UnavailablePipeline`` trả lỗi 503 an toàn; các thành phần sau sẽ thay thế.
+"""
+
+from __future__ import annotations
+
+import time
+import uuid
+from typing import Any, AsyncIterator, Mapping, Protocol, runtime_checkable
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+
+from app.components.auth_middleware import AuthMiddleware, set_current_tenant
+from app.components.error_mapper import ErrorMapper
+from app.components.health_service import HealthService
+from app.components.observability_service import ObservabilityService
+from app.components.schema_validator import SchemaValidationError, SchemaValidator
+from app.models.core import Config, Tenant
+
+# ID header phản hồi để truy vết (R15.6).
+_REQUEST_ID_HEADER = "x-request-id"
+
+
+# ---------------------------------------------------------------------------
+# Lỗi HTTP nội bộ mang payload lỗi OpenAI đã dựng sẵn
+# ---------------------------------------------------------------------------
+
+
+class CloakGateHTTPError(Exception):
+    """Lỗi mang sẵn ``(status_code, payload)`` theo định dạng OpenAI (R15).
+
+    Payload đã được Error_Mapper dựng, nên exception handler chỉ việc phát ra
+    ``JSONResponse`` tương ứng.
+    """
+
+    def __init__(self, status_code: int, payload: dict) -> None:
+        super().__init__(payload.get("error", {}).get("message", "error"))
+        self.status_code = status_code
+        self.payload = payload
+
+
+class PipelineUnavailable(Exception):
+    """Pipeline (Router/Provider) chưa sẵn sàng phục vụ request.
+
+    Được dùng bởi ``UnavailablePipeline`` mặc định để báo rằng các thành phần
+    downstream (Router, Provider) chưa được nối. Gateway ánh xạ thành 503.
+    """
+
+
+# ---------------------------------------------------------------------------
+# Model registry — ánh xạ model cấu hình & trạng thái khả dụng (R1.3, R1.8)
+# ---------------------------------------------------------------------------
+
+
+class ModelRegistry:
+    """Theo dõi model được cấu hình và trạng thái health check gần nhất (R1.3).
+
+    - ``is_configured(model)``: model có nằm trong ánh xạ cấu hình không (R1.8).
+    - ``available_models()``: các model có health check gần nhất thành công (R1.3).
+    """
+
+    def __init__(self, models: Mapping[str, bool] | None = None) -> None:
+        # model_id -> healthy (True nếu health check gần nhất thành công).
+        self._models: dict[str, bool] = dict(models or {})
+
+    def add_model(self, model: str, healthy: bool = True) -> None:
+        self._models[model] = healthy
+
+    def set_health(self, model: str, healthy: bool) -> None:
+        if model in self._models:
+            self._models[model] = healthy
+
+    def is_configured(self, model: str) -> bool:
+        return model in self._models
+
+    def available_models(self) -> list[str]:
+        return [m for m, healthy in self._models.items() if healthy]
+
+    @property
+    def configured_models(self) -> list[str]:
+        return list(self._models.keys())
+
+
+def build_model_registry_from_config(config: Config) -> ModelRegistry:
+    """Dựng ``ModelRegistry`` từ ``Config``.
+
+    Model được cấu hình là hợp của: (1) các khóa trong ``model_routes`` và (2) các
+    model khai báo trên từng Provider_Key. Mặc định coi là khả dụng (healthy) cho
+    tới khi health check cập nhật khác đi.
+    """
+    registry = ModelRegistry()
+    for model_name in config.model_routes:
+        registry.add_model(model_name, healthy=True)
+    for provider in config.providers:
+        for key in provider.keys:
+            for model in key.models:
+                if not registry.is_configured(model):
+                    registry.add_model(model, healthy=True)
+    return registry
+
+
+# ---------------------------------------------------------------------------
+# Giao diện pipeline (được tiêm vào; Router/Provider triển khai ở task sau)
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class RequestPipeline(Protocol):
+    """Giao diện downstream mà API_Gateway chuyển tiếp tới sau khi validate.
+
+    Được tiêm vào để tách API_Gateway khỏi Router/Provider (chưa triển khai).
+    """
+
+    async def chat_completion(
+        self, body: dict, tenant: Tenant, request_id: str
+    ) -> dict:
+        ...
+
+    def chat_completion_stream(
+        self, body: dict, tenant: Tenant, request_id: str
+    ) -> AsyncIterator[str]:
+        ...
+
+    async def embeddings(self, body: dict, tenant: Tenant, request_id: str) -> dict:
+        ...
+
+
+class UnavailablePipeline:
+    """Pipeline mặc định khi Router/Provider chưa được nối.
+
+    Trả lỗi ``PipelineUnavailable`` cho mọi thao tác. Gateway ánh xạ thành HTTP
+    503 theo định dạng OpenAI, không để lộ chi tiết nội bộ (R15.4).
+    """
+
+    async def chat_completion(self, body: dict, tenant: Tenant, request_id: str) -> dict:
+        raise PipelineUnavailable("Request pipeline is not configured yet.")
+
+    async def chat_completion_stream(
+        self, body: dict, tenant: Tenant, request_id: str
+    ) -> AsyncIterator[str]:
+        raise PipelineUnavailable("Request pipeline is not configured yet.")
+        yield  # pragma: no cover - làm hàm trở thành async generator
+
+    async def embeddings(self, body: dict, tenant: Tenant, request_id: str) -> dict:
+        raise PipelineUnavailable("Request pipeline is not configured yet.")
+
+
+# ---------------------------------------------------------------------------
+# Tạo app
+# ---------------------------------------------------------------------------
+
+
+def create_app(
+    *,
+    auth_middleware: AuthMiddleware | None = None,
+    error_mapper: ErrorMapper | None = None,
+    observability: ObservabilityService | None = None,
+    schema_validator: SchemaValidator | None = None,
+    model_registry: ModelRegistry | None = None,
+    pipeline: RequestPipeline | None = None,
+    health_service: HealthService | None = None,
+    config: Config | None = None,
+) -> FastAPI:
+    """Dựng và trả về FastAPI app của API_Gateway với các phụ thuộc được tiêm.
+
+    Mọi phụ thuộc đều tùy chọn để dễ kiểm thử; giá trị mặc định an toàn được dùng
+    khi không cung cấp. Nếu có ``config`` mà không có ``model_registry`` thì
+    registry được dựng từ ``config``.
+    """
+    app = FastAPI(title="Cloak Gate", version="0.1.0")
+
+    if model_registry is None:
+        model_registry = (
+            build_model_registry_from_config(config) if config is not None else ModelRegistry()
+        )
+
+    app.state.auth_middleware = auth_middleware or AuthMiddleware()
+    app.state.error_mapper = error_mapper or ErrorMapper()
+    app.state.observability = observability or ObservabilityService()
+    app.state.schema_validator = schema_validator or SchemaValidator()
+    app.state.model_registry = model_registry
+    app.state.pipeline = pipeline or UnavailablePipeline()
+    app.state.health_service = health_service or HealthService()
+    app.state.config = config
+
+    _register_middleware(app)
+    _register_exception_handlers(app)
+    _register_routes(app)
+    return app
+
+
+# ---------------------------------------------------------------------------
+# Middleware & exception handlers
+# ---------------------------------------------------------------------------
+
+
+def _register_middleware(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def _assign_request_id(request: Request, call_next):  # type: ignore[no-untyped-def]
+        # Sinh request_id cho mọi request để phục vụ truy vết (R15.6). Ưu tiên
+        # giá trị client cung cấp qua header nếu có.
+        request_id = request.headers.get(_REQUEST_ID_HEADER) or f"req_{uuid.uuid4().hex}"
+        request.state.request_id = request_id
+        response = await call_next(request)
+        response.headers.setdefault(_REQUEST_ID_HEADER, request_id)
+        return response
+
+
+def _register_exception_handlers(app: FastAPI) -> None:
+    @app.exception_handler(CloakGateHTTPError)
+    async def _handle_gateway_error(request: Request, exc: CloakGateHTTPError):  # type: ignore[no-untyped-def]
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=exc.payload,
+            headers={_REQUEST_ID_HEADER: getattr(request.state, "request_id", "")},
+        )
+
+    @app.exception_handler(Exception)
+    async def _handle_unexpected_error(request: Request, exc: Exception):  # type: ignore[no-untyped-def]
+        # Lỗi nội bộ không xử lý tường minh -> 500 an toàn, không lộ stack trace,
+        # Provider_Key hay cấu hình nội bộ (R15.4).
+        mapper: ErrorMapper = request.app.state.error_mapper
+        request_id = getattr(request.state, "request_id", "")
+        status, payload = mapper.from_internal_error(request_id=request_id)
+        return JSONResponse(
+            status_code=status,
+            content=payload,
+            headers={_REQUEST_ID_HEADER: request_id},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Auth dependency (R2)
+# ---------------------------------------------------------------------------
+
+
+async def _authenticate(request: Request) -> Tenant:
+    """Xác thực Virtual_Key và gắn Tenant cho các route ``/v1/*`` (R2).
+
+    Thất bại xác thực -> 401; vượt hạn mức -> 429. Trong cả hai trường hợp KHÔNG
+    chuyển tiếp request tới Provider (dependency dừng trước khi vào endpoint).
+    """
+    auth: AuthMiddleware = request.app.state.auth_middleware
+    mapper: ErrorMapper = request.app.state.error_mapper
+    request_id: str = getattr(request.state, "request_id", "")
+
+    header = request.headers.get("authorization")
+    result = auth.authenticate(header)
+    if not result.is_ok:
+        status, payload = mapper.to_openai_error(
+            message="Invalid authentication credentials.",
+            error_type="authentication_error",
+            http_status=401,
+            code="invalid_api_key",
+            request_id=request_id,
+        )
+        raise CloakGateHTTPError(status, payload)
+
+    if result.virtual_key is not None and not auth.check_rate_limit(result.virtual_key):
+        status, payload = mapper.to_openai_error(
+            message=(
+                "Rate limit exceeded for this key. Please wait and retry your request."
+            ),
+            error_type="rate_limit_error",
+            http_status=429,
+            code="rate_limit_exceeded",
+            request_id=request_id,
+        )
+        raise CloakGateHTTPError(status, payload)
+
+    tenant = result.tenant or Tenant(tenant_id="unknown", display_name="unknown")
+    # Gắn Tenant vào request context xuyên suốt quá trình xử lý (R2.5).
+    request.state.tenant = tenant
+    set_current_tenant(tenant)
+    return tenant
+
+
+# ---------------------------------------------------------------------------
+# Helpers dùng chung trong route
+# ---------------------------------------------------------------------------
+
+
+async def _parse_json_body(request: Request) -> Any:
+    """Đọc body thô và phân tích JSON; lỗi phân tích -> 400 OpenAI (R1.6)."""
+    mapper: ErrorMapper = request.app.state.error_mapper
+    request_id: str = getattr(request.state, "request_id", "")
+    raw = await request.body()
+    try:
+        import json
+
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        status, payload = mapper.to_openai_error(
+            message="Request body is not valid JSON.",
+            error_type="invalid_request_error",
+            http_status=400,
+            code="invalid_json",
+            request_id=request_id,
+        )
+        raise CloakGateHTTPError(status, payload)
+
+
+def _schema_error_to_http(request: Request, exc: SchemaValidationError) -> CloakGateHTTPError:
+    """Ánh xạ ``SchemaValidationError`` thành lỗi 400 OpenAI (R1.7)."""
+    mapper: ErrorMapper = request.app.state.error_mapper
+    request_id: str = getattr(request.state, "request_id", "")
+    status, payload = mapper.to_openai_error(
+        message=exc.message,
+        error_type="invalid_request_error",
+        http_status=400,
+        param=exc.param,
+        code=exc.code,
+        request_id=request_id,
+    )
+    return CloakGateHTTPError(status, payload)
+
+
+def _ensure_model_supported(request: Request, model: str) -> None:
+    """Kiểm tra model nằm trong ánh xạ cấu hình; nếu không -> 404 (R1.8, R15.3)."""
+    registry: ModelRegistry = request.app.state.model_registry
+    if not registry.is_configured(model):
+        mapper: ErrorMapper = request.app.state.error_mapper
+        request_id: str = getattr(request.state, "request_id", "")
+        status, payload = mapper.from_model_not_found(model=model, request_id=request_id)
+        raise CloakGateHTTPError(status, payload)
+
+
+async def _pipeline_error_to_http(request: Request, exc: Exception) -> CloakGateHTTPError:
+    """Ánh xạ lỗi pipeline (chưa nối) thành 503 OpenAI an toàn."""
+    mapper: ErrorMapper = request.app.state.error_mapper
+    request_id: str = getattr(request.state, "request_id", "")
+    status, payload = mapper.to_openai_error(
+        message="The service is temporarily unable to handle the request.",
+        error_type="api_error",
+        http_status=503,
+        code="service_unavailable",
+        request_id=request_id,
+    )
+    return CloakGateHTTPError(status, payload)
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+
+
+def _register_routes(app: FastAPI) -> None:
+    @app.post("/v1/chat/completions")
+    async def chat_completions(request: Request, tenant: Tenant = Depends(_authenticate)):  # type: ignore[no-untyped-def]
+        validator: SchemaValidator = request.app.state.schema_validator
+        pipeline: RequestPipeline = request.app.state.pipeline
+        request_id: str = getattr(request.state, "request_id", "")
+
+        body = await _parse_json_body(request)
+        try:
+            validator.validate_chat_completion(body)
+        except SchemaValidationError as exc:
+            raise _schema_error_to_http(request, exc)
+
+        _ensure_model_supported(request, body["model"])
+
+        stream = bool(body.get("stream", False))
+        try:
+            if stream:
+                # Streaming (R1.5, R6.1): trả SSE. Streaming_Handler (task 15) sẽ
+                # cung cấp generator chunk thực tế; ở đây chỉ nối luồng.
+                generator = pipeline.chat_completion_stream(body, tenant, request_id)
+                return StreamingResponse(
+                    generator,
+                    media_type="text/event-stream",
+                    headers={_REQUEST_ID_HEADER: request_id},
+                )
+            result = await pipeline.chat_completion(body, tenant, request_id)
+            return JSONResponse(
+                status_code=200,
+                content=result,
+                headers={_REQUEST_ID_HEADER: request_id},
+            )
+        except PipelineUnavailable as exc:
+            raise await _pipeline_error_to_http(request, exc)
+
+    @app.post("/v1/embeddings")
+    async def embeddings(request: Request, tenant: Tenant = Depends(_authenticate)):  # type: ignore[no-untyped-def]
+        validator: SchemaValidator = request.app.state.schema_validator
+        pipeline: RequestPipeline = request.app.state.pipeline
+        request_id: str = getattr(request.state, "request_id", "")
+
+        body = await _parse_json_body(request)
+        try:
+            validator.validate_embeddings(body)
+        except SchemaValidationError as exc:
+            raise _schema_error_to_http(request, exc)
+
+        _ensure_model_supported(request, body["model"])
+
+        try:
+            result = await pipeline.embeddings(body, tenant, request_id)
+            return JSONResponse(
+                status_code=200,
+                content=result,
+                headers={_REQUEST_ID_HEADER: request_id},
+            )
+        except PipelineUnavailable as exc:
+            raise await _pipeline_error_to_http(request, exc)
+
+    @app.get("/v1/models")
+    async def list_models(request: Request, tenant: Tenant = Depends(_authenticate)):  # type: ignore[no-untyped-def]
+        # Chỉ trả model có health check gần nhất thành công (R1.3), theo cấu trúc
+        # response Models của OpenAI.
+        registry: ModelRegistry = request.app.state.model_registry
+        request_id: str = getattr(request.state, "request_id", "")
+        created = int(time.time())
+        data = [
+            {
+                "id": model,
+                "object": "model",
+                "created": created,
+                "owned_by": "cloak-gate",
+            }
+            for model in registry.available_models()
+        ]
+        return JSONResponse(
+            status_code=200,
+            content={"object": "list", "data": data},
+            headers={_REQUEST_ID_HEADER: request_id},
+        )
+
+    @app.get("/metrics")
+    async def metrics(request: Request):  # type: ignore[no-untyped-def]
+        # Prometheus exposition format (R11.1). Không yêu cầu xác thực.
+        observability: ObservabilityService = request.app.state.observability
+        return PlainTextResponse(
+            content=observability.render_prometheus(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+    @app.get("/health")
+    async def health(request: Request):  # type: ignore[no-untyped-def]
+        # Trạng thái sẵn sàng của hệ thống và phụ thuộc bắt buộc (R13.5, R14.6).
+        # Không yêu cầu xác thực. Trả trong <=2s: 200 khi "sẵn sàng", 503 kèm
+        # danh sách phụ thuộc lỗi khi "không sẵn sàng".
+        health_service: HealthService = request.app.state.health_service
+        request_id: str = getattr(request.state, "request_id", "")
+        report = await health_service.check()
+        return JSONResponse(
+            status_code=report.http_status,
+            content=report.to_dict(),
+            headers={_REQUEST_ID_HEADER: request_id},
+        )
+
+
+# App mặc định ở cấp module để chạy ``uvicorn app.gateway:app`` (dùng phụ thuộc
+# mặc định an toàn; sẽ được cấu hình đầy đủ khi nối pipeline ở task tích hợp).
+app = create_app()

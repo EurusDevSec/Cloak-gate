@@ -1,0 +1,16 @@
+# Loại các tệp không cần cho image runtime nhằm giảm kích thước build context.
+.git
+.gitignore
+.kiro
+docs
+grafana
+tests
+**/__pycache__
+**/*.pyc
+.pytest_cache
+requirements-dev.txt
+*.md
+.env
+.env.*
+.venv
+venv

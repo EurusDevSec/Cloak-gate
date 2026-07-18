@@ -28,6 +28,17 @@ Vấn đề gặp phải:
 Điểm mấu chốt: **nhân viên (code của bạn) không cần đổi cách làm việc.** Họ vẫn quay số như cũ,
 chỉ là số đó giờ trỏ về người lễ tân thay vì gọi thẳng tổng đài.
 
+```mermaid
+graph LR
+    A[Ứng dụng của bạn] -->|base_url trỏ về đây| B[🛡️ Cloak Gate\nNgười lễ tân trung gian]
+    B -->|key thật, tự chọn| P1[OpenAI]
+    B -->|key thật, tự chọn| P2[Groq]
+    B -->|key thật, tự chọn| P3[Gemini]
+    B -->|key thật, tự chọn| P4[...]
+
+    style B fill:#4f46e5,color:#fff
+```
+
 ---
 
 ## 2. Ba nguyên tắc thiết kế cốt lõi
@@ -42,74 +53,113 @@ chỉ là số đó giờ trỏ về người lễ tân thay vì gọi thẳng t
 
 ## 3. "OpenAI-compatible" nghĩa là gì? (Điểm hay gây hiểu nhầm)
 
-Đây là câu hỏi bạn vừa đặt, và rất quan trọng nên tách riêng một mục.
-
 **"Tương thích OpenAI" mô tả GIAO DIỆN PHÍA CLIENT, không phải giới hạn provider phía sau.**
 
-```
-  Ứng dụng của bạn
-        │   nói bằng "ngôn ngữ OpenAI" (định dạng request/response chuẩn OpenAI)
-        ▼
-   ┌─────────────┐
-   │ Cloak Gate  │   dịch sang định dạng nội bộ chung
-   └─────────────┘
-        │   gọi provider bằng adapter tương ứng
-        ▼
-  OpenAI | Groq | Gemini | Anthropic | ...
+```mermaid
+graph TB
+    subgraph Client["Phía Client (Northbound)"]
+        App[Ứng dụng / OpenAI SDK]
+    end
+
+    subgraph GW["Cloak Gate"]
+        IN[Ingress\nOpenAI-compatible API]
+        CORE[Core Engine\nCache · Routing · Fallback · RAG]
+        OUT[Egress Adapters]
+    end
+
+    subgraph Providers["Phía Provider (Southbound)"]
+        P1[OpenAI]
+        P2[Groq]
+        P3[Gemini]
+        P4[Anthropic]
+        P5[...]
+    end
+
+    App -->|POST /v1/chat/completions\nngôn ngữ OpenAI| IN
+    IN --> CORE
+    CORE --> OUT
+    OUT -->|OpenAI API| P1
+    OUT -->|Groq API| P2
+    OUT -->|Gemini API| P3
+    OUT -->|Anthropic API| P4
+    OUT -->|...| P5
+
+    style IN fill:#16a34a,color:#fff
+    style CORE fill:#4f46e5,color:#fff
+    style OUT fill:#b45309,color:#fff
 ```
 
-Tại sao chọn "ngôn ngữ OpenAI" làm chuẩn chung ở cổng vào:
-- Định dạng Chat Completions của OpenAI đã thành **chuẩn de-facto** của cả ngành. Rất nhiều
-  provider (Groq, một số endpoint Gemini, Together, v.v.) đã hỗ trợ hoặc mô phỏng nó.
+Tại sao chọn chuẩn OpenAI ở cổng vào:
+- Định dạng Chat Completions của OpenAI đã thành **chuẩn de-facto** của cả ngành.
 - Người dùng đang xài OpenAI SDK chỉ cần đổi `base_url` → đạt mục tiêu Zero Code Change.
 - Gateway có **một schema duy nhất** để làm cache, routing, fallback, chuẩn hóa lỗi.
 
-Giới hạn cần hiểu rõ:
-- Nếu client của bạn dùng **API native khác** (ví dụ Anthropic dùng `POST /v1/messages`,
-  Gemini có cấu trúc riêng), thì "chỉ đổi base_url" **chưa đủ** vì schema khác nhau.
-- Hướng mở rộng: thêm các **ingress adapter** riêng cho từng provider-native, rồi bên trong
-  đều quy về một `CanonicalRequest` (request chuẩn hóa nội bộ) để xử lý chung.
-
-Tóm lại: **OpenAI là "tiếng phổ thông" ở cổng vào, không phải nhà cung cấp duy nhất.**
+Giới hạn: nếu client dùng API native khác (Anthropic Messages, Gemini native...) thì đổi
+`base_url` chưa đủ — cần thêm ingress adapter riêng. **OpenAI là tiếng phổ thông ở cổng
+vào, không phải nhà cung cấp duy nhất.**
 
 ---
 
 ## 4. Kiến trúc tổng thể
 
-Cloak Gate gồm 4 dịch vụ chạy trong Docker:
+```mermaid
+graph TB
+    Client[Ứng dụng người dùng\nOpenAI SDK] -->|Virtual Key| GW
 
-```
-┌──────────────────────── Cloak Gate ────────────────────────┐
-│                                                             │
-│   API_Gateway (FastAPI)  ← bộ não, nhận & điều phối request │
-│        │                                                    │
-│        ├── Redis          ← lưu semantic cache              │
-│        ├── Qdrant         ← vector DB cho RAG               │
-│        └── RabbitMQ       ← hàng đợi cho tác vụ nền          │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-        │
-        ▼  gọi ra ngoài bằng API key thật
-   Các LLM Provider (OpenAI, Groq, Gemini...)
-```
+    subgraph Docker["🐳 Docker Compose — 4 dịch vụ"]
+        GW[API_Gateway\nFastAPI · LiteLLM]
+        Redis[(Redis\nSemantic Cache)]
+        Qdrant[(Qdrant\nVector DB · RAG)]
+        MQ[[RabbitMQ\nMessage Broker]]
 
-### Pipeline xử lý một request (thứ tự có chủ đích)
+        GW <--> Redis
+        GW <--> Qdrant
+        GW <--> MQ
+    end
 
-Khi một request đi vào, nó chạy qua chuỗi các bước sau. **Thứ tự này được sắp xếp để loại
-bỏ việc tốn kém càng sớm càng tốt:**
+    GW -->|Provider Key thật| P1[OpenAI]
+    GW -->|Provider Key thật| P2[Groq]
+    GW -->|Provider Key thật| P3[Gemini]
 
-```
-1. Auth        → chưa xác thực thì loại ngay, không tốn tài nguyên gì
-2. Validation  → sai định dạng thì loại trước khi vào logic nghiệp vụ
-3. Collapser   → gộp request trùng lặp đang chờ, tránh xử lý lặp
-4. Cache       → có sẵn câu trả lời cũ thì trả luôn, khỏi gọi provider
-5. RAG + Context → làm giàu và cắt gọn ngữ cảnh
-6. Compressor  → nén prompt ngay trước khi gửi để tiết kiệm token tối đa
-7. Router      → chọn key tốt nhất & fallback, đây là bước cuối gọi provider
+    Monitor[Prometheus\nGrafana] -.scrape /metrics.- GW
+    Alert[Telegram / Discord] -.webhook cảnh báo.- GW
+
+    style GW fill:#4f46e5,color:#fff
+    style Docker fill:#f0f9ff,stroke:#0ea5e9
 ```
 
-Nguyên tắc: mỗi bước **tự bỏ qua** nếu request không đủ điều kiện (ví dụ streaming, hoặc
-`temperature > 0`) và chuyển tiếp nguyên vẹn sang bước sau.
+### Pipeline xử lý request (thứ tự có chủ đích)
+
+```mermaid
+flowchart LR
+    R[Request] --> A1
+
+    A1{Auth\nR2} -->|401| ERR[Lỗi]
+    A1 -->|OK| A2
+
+    A2{Schema\nValidation R1} -->|400/404| ERR
+    A2 -->|OK| A3
+
+    A3[Request\nCollapser R5] --> A4
+
+    A4{Semantic\nCache R7} -->|HIT| RESP[Response]
+    A4 -->|MISS| A5
+
+    A5[RAG + Context\nWorker R9·R10] --> A6
+
+    A6[Prompt\nCompressor R8] --> A7
+
+    A7[Router\nR3·R4] --> PROV[Provider]
+    PROV --> RESP
+
+    style A4 fill:#16a34a,color:#fff
+    style A7 fill:#4f46e5,color:#fff
+    style ERR fill:#dc2626,color:#fff
+    style RESP fill:#15803d,color:#fff
+```
+
+> **Nguyên tắc:** loại bỏ việc tốn kém **càng sớm càng tốt**. Auth rẻ nhất → kiểm tra trước;
+> gọi Provider đắt nhất → để cuối cùng.
 
 ---
 
@@ -119,232 +169,428 @@ Nguyên tắc: mỗi bước **tự bỏ qua** nếu request không đủ điề
 
 **Vấn đề:** Không thể đưa API key thật cho client (họ sẽ lạm dụng hoặc làm lộ).
 
-**Giải pháp:** Cloak Gate cấp cho client một **Virtual Key** (khóa ảo). Client dùng khóa ảo
-này để gọi vào gateway. Bên trong, gateway mới dùng **Provider Key** (khóa thật) để gọi ra.
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant GW as Cloak Gate
+    participant P as Provider
 
-```
-Client  ──(Virtual Key)──►  Cloak Gate  ──(Provider Key thật)──►  OpenAI
+    C->>GW: POST /v1/chat/completions\nAuthorization: Bearer vk-abc123 (Virtual Key)
+    GW->>GW: Tra cứu vk-abc123 → Tenant A\nKiểm tra status + rate limit
+    alt Virtual Key không hợp lệ / hết hạn / vượt hạn mức
+        GW-->>C: 401 / 429 (định dạng OpenAI)
+    else Hợp lệ
+        GW->>P: POST request\nAuthorization: Bearer sk-real-key (Provider Key thật)
+        Note over C,P: Client không bao giờ thấy Provider Key
+        P-->>GW: Response
+        GW-->>C: Response (Provider Key bị loại bỏ)
+    end
 ```
 
 Lý thuyết liên quan:
-- **Tenant (đơn vị cô lập dữ liệu):** mỗi Virtual Key gắn với một Tenant. Dữ liệu cache, RAG
-  của tenant này **không bao giờ** rò rỉ sang tenant khác. Giống như mỗi khách hàng có một
-  ngăn tủ khóa riêng.
-- **Rate limit theo Virtual Key:** giới hạn số request mỗi client trong một cửa sổ thời gian,
-  chống một client dùng hết tài nguyên của cả hệ thống.
-- Khóa ảo được lưu dạng **hash** (băm), không lưu văn bản gốc — nếu DB bị lộ thì khóa vẫn an toàn.
+- **Tenant isolation:** mỗi Virtual Key → một Tenant → dữ liệu cache/RAG không rò rỉ chéo.
+- Virtual Key lưu dạng **hash** — DB bị lộ thì khóa vẫn an toàn.
+- **Rate limit theo Virtual Key:** chống một client chiếm hết tài nguyên.
+
+---
 
 ### 5.2. Router nhận biết Rate Limit — "chọn tổng đài rảnh"
 
-**Vấn đề:** Bạn có nhiều free key. Gọi mù thì dễ bị 429.
+**Vấn đề:** Nhiều free key, gọi mù thì dễ 429.
 
-**Lý thuyết:** Router giữ một **bảng ước lượng hạn mức còn lại** cho mỗi key:
-- `remaining_requests`: số request còn gọi được.
-- `remaining_tokens`: số token còn dùng được.
+```mermaid
+graph TB
+    R[Router] --> Q{Tìm key\ntốt nhất}
 
-Cách cập nhật:
-- Provider trả về header như `x-ratelimit-remaining-requests` → Router đọc và cập nhật chính xác.
-- Chưa có header → Router **tự trừ đi 1** sau mỗi lần gửi (ước lượng lạc quan).
+    Q --> K1["Key A\nremaining: 45 ✅"]
+    Q --> K2["Key B\nremaining: 12 ✅"]
+    Q --> K3["Key C\n⏸️ cooldown 58s"]
+    Q --> K4["Key D\nremaining: 0 ❌"]
 
-Cách chọn key: **chọn key còn nhiều hạn mức nhất.** Nếu hòa nhau → chọn key khai báo trước
-(để kết quả có tính xác định, dễ debug).
+    K1 -->|Điểm cao nhất| SELECT[✅ Chọn Key A]
 
-**Cooldown:** nếu một key bị 429, Router "phạt" nó bằng cách cho nghỉ (mặc định 60 giây),
-đặt hạn mức về 0, và loại khỏi danh sách chọn cho tới khi hết phạt.
+    SELECT --> P[Gọi Provider]
+    P -->|Header: x-ratelimit-remaining: 44| UPDATE[Cập nhật\nremaining = 44]
+    P -->|HTTP 429| COOL["⏸️ Key A cooldown 60s\nremaining = 0"]
+```
 
-Đây là một dạng thuật toán **load balancing có trạng thái** (stateful), khác với round-robin
-đơn giản vì nó dựa trên "sức khỏe" thực tế của từng key.
+Cách hoạt động:
+- Provider trả header `x-ratelimit-remaining-*` → Router cập nhật **chính xác**.
+- Chưa có header → Router **tự trừ 1** (ước lượng thận trọng).
+- Bị 429 → **cooldown 60s**, hạn mức về 0, loại khỏi danh sách.
+- Đây là **stateful load balancing** — khác round-robin vì dựa trên sức khỏe thực tế của key.
+
+---
 
 ### 5.3. Fallback động — "tổng đài A hỏng thì gọi B"
 
-**Vấn đề:** Provider có thể lỗi (429, 5xx), timeout, hoặc mất mạng.
+```mermaid
+flowchart TD
+    START[Gọi Provider A\ngpt-4] -->|429 hoặc 5xx hoặc timeout| F1
 
-**Lý thuyết:** Với mỗi model, config khai báo một **chuỗi fallback có thứ tự**:
+    F1[Fallback 1\nGroq · llama-70b] -->|429 hoặc 5xx| F2
+    F1 -->|200 ✅| SUCCESS[Trả kết quả về client]
 
-```yaml
-gpt-4:
-  - {provider: openai,  model: gpt-4}       # thử đầu tiên
-  - {provider: groq,    model: llama-70b}   # nếu trên fail
-  - {provider: gemini,  model: gemini-pro}  # nếu vẫn fail
+    F2[Fallback 2\nGemini · gemini-pro] -->|429 hoặc 5xx| EXHAUST
+    F2 -->|200 ✅| SUCCESS
+
+    EXHAUST[Cạn danh sách fallback] --> ERR[502 Bad Gateway\nOpenAI error format]
+
+    style SUCCESS fill:#15803d,color:#fff
+    style ERR fill:#dc2626,color:#fff
+    style EXHAUST fill:#7c3aed,color:#fff
 ```
 
-Router thử tuần tự theo thứ tự cho tới khi có một cái trả về thành công (2xx), hoặc cạn danh
-sách thì trả lỗi 502. Có giới hạn số lần thử (mặc định 3) để tránh thử vô hạn.
+Mẫu thiết kế: **graceful degradation** — thà dùng model yếu hơn còn hơn không trả lời được.
+Giới hạn tổng số lần thử: 1–10 (mặc định 3) để tránh loop vô hạn.
 
-Đây là mẫu **circuit breaker + retry với degradation** (suy giảm có kiểm soát): thà trả lời
-bằng model yếu hơn còn hơn không trả lời được.
+---
 
 ### 5.4. Request Collapsing — "gộp câu hỏi trùng"
 
-**Vấn đề:** 100 người cùng lúc hỏi y hệt một câu. Gọi provider 100 lần là lãng phí.
+**Vấn đề:** 100 người cùng hỏi y hệt → gọi provider 100 lần là lãng phí.
 
-**Lý thuyết:** Đây là kỹ thuật **single-flight / de-duplication**.
-- Tính một **khóa băm** từ `(tenant, model, nội dung đã chuẩn hóa)`.
-- Chuẩn hóa = bỏ khoảng trắng thừa + sắp xếp các trường + bỏ trường null. Nhờ vậy hai câu
-  hỏi "giống nhau về bản chất" cho ra **cùng một khóa băm**.
-- Nếu một request với khóa X **đang bay** (in-flight), request thứ hai cùng khóa X sẽ
-  **chờ ké** kết quả thay vì gọi lại. Khi có kết quả, tất cả cùng nhận.
+```mermaid
+sequenceDiagram
+    participant C1 as Client 1
+    participant C2 as Client 2
+    participant C3 as Client 3
+    participant RC as Request Collapser
+    participant P as Provider
 
-Điều kiện KHÔNG gộp: `temperature > 0` (kết quả ngẫu nhiên), `n > 1`, hoặc streaming — vì
-những request này không thể chia sẻ chung một kết quả.
+    C1->>RC: "Thủ đô VN là gì?" hash=X
+    RC->>P: Gọi Provider (lần DUY NHẤT)
+    C2->>RC: "Thủ đô VN là gì?" hash=X
+    Note over RC: hash X đang in-flight → đăng ký chờ
+    C3->>RC: "Thủ đô VN là gì?" hash=X
+    Note over RC: hash X đang in-flight → đăng ký chờ
+    P-->>RC: Response "Hà Nội"
+    RC-->>C1: "Hà Nội"
+    RC-->>C2: "Hà Nội"
+    RC-->>C3: "Hà Nội"
+    Note over RC: Giải phóng hash X
+```
+
+Kỹ thuật **single-flight**: khóa băm = `hash(tenant + model + nội dung chuẩn hóa)`.
+Không gộp khi: `temperature > 0` (ngẫu nhiên), `n > 1`, hoặc `stream = true`.
+
+---
 
 ### 5.5. Semantic Cache — "trí nhớ theo ý nghĩa"
 
-**Vấn đề:** Cache thông thường chỉ khớp khi câu hỏi giống **từng chữ**. Nhưng "Thủ đô Việt Nam
-là gì?" và "Việt Nam có thủ đô nào?" cùng ý nghĩa mà chữ khác nhau.
+**Vấn đề:** Cache thông thường chỉ khớp khi câu hỏi giống **từng chữ**.
 
-**Lý thuyết — Embedding & Cosine Similarity:**
-- **Embedding** là biến một câu thành một **vector** (dãy số) sao cho câu cùng ý nghĩa cho
-  vector gần nhau trong không gian nhiều chiều.
-- **Cosine Similarity** đo góc giữa hai vector, giá trị từ -1 đến 1. Càng gần 1 = càng giống
-  nghĩa.
+#### Lý thuyết Embedding & Cosine Similarity
 
-Cách hoạt động:
-1. Câu hỏi mới → tính embedding.
-2. Tìm trong cache (cùng tenant, chưa hết hạn) câu có cosine cao nhất.
-3. Nếu cosine ≥ ngưỡng (mặc định **0.92**) → **Cache Hit**, trả kết quả cũ, không gọi provider.
-4. Nếu thấp hơn → **Cache Miss**, gọi provider và lưu kết quả mới.
+```mermaid
+graph LR
+    subgraph Embedding["Không gian Vector (hình dung 2D)"]
+        V1["'Thủ đô VN là gì?'\n→ vector [0.8, 0.6]"]
+        V2["'VN có thủ đô nào?'\n→ vector [0.82, 0.57]"]
+        V3["'Trời hôm nay thế nào?'\n→ vector [0.1, 0.9]"]
+    end
 
-Điểm hay — **"chi phí bằng 0":** embedding chạy **cục bộ trên CPU** bằng FastEmbed, không gọi
-API bên ngoài nên không tốn token. Chi phí chỉ là điện + CPU của máy bạn.
+    V1 <-->|cosine = 0.98 ✅ HIT| V2
+    V1 <-->|cosine = 0.41 ❌ MISS| V3
+```
 
-Fail-open: nếu Redis chết hoặc embedding lỗi → coi như Cache Miss và gọi provider bình thường,
-**không làm hỏng request**. Cache là tối ưu, không phải bắt buộc.
+#### Luồng tra cứu cache
+
+```mermaid
+flowchart TD
+    Q[Câu hỏi mới] --> E[Tính Embedding\nFastEmbed · CPU · không gọi API]
+    E --> S[Tìm trong Redis\ncùng Tenant · chưa hết TTL]
+    S --> CMP{Cosine Similarity\nvới mục gần nhất}
+
+    CMP -->|≥ 0.92\nCache HIT| RETURN[Trả kết quả cũ\n⚡ không gọi Provider]
+    CMP -->|< 0.92\nCache MISS| CALL[Gọi Provider]
+    CALL --> STORE[Lưu kết quả vào cache\ntheo Tenant · TTL 3600s]
+    STORE --> RETURN2[Trả kết quả mới]
+
+    ERR[Redis lỗi /\nEmbed lỗi] -->|fail-open| CALL
+
+    style RETURN fill:#15803d,color:#fff
+    style CMP fill:#4f46e5,color:#fff
+```
+
+**"Chi phí bằng 0":** embedding chạy **cục bộ trên CPU** — tốn điện, không tốn token API.
+
+---
 
 ### 5.6. Nén Prompt thích ứng — "rút gọn câu hỏi"
 
-**Vấn đề:** Prompt dài = nhiều token = đắt tiền + chậm.
+```mermaid
+flowchart TD
+    PROMPT[Prompt gốc\n1000 tokens] --> H[Tầng 1: Heuristic\nCPU · luôn chạy]
+    H -->|Gộp khoảng trắng\nChuẩn hóa JSON/Markdown| H2[Prompt sau heuristic\n~920 tokens]
 
-**Hai tầng nén:**
+    H2 --> CHECK{Bật nén sâu\nvà có GPU?}
+    CHECK -->|Không| DONE
+    CHECK -->|Có| DEEP[Tầng 2: LLMLingua\nPerplexity-based · GPU]
 
-1. **Heuristic (luôn chạy, trên CPU):** gộp khoảng trắng thừa, bỏ xuống dòng dư, chuẩn hóa
-   JSON/Markdown. **Giữ nguyên** nội dung trong code block và chuỗi trong ngoặc kép (vì đổi
-   chúng sẽ làm sai nghĩa).
+    DEEP --> RATIO{Tỷ lệ nén\n> 50% token gốc?}
+    RATIO -->|Còn ≥ 50%\nan toàn| DONE[Prompt nén\ngửi tới Router]
+    RATIO -->|< 50%\nnghi mất thông tin| FALLBACK[⚠️ Dùng prompt GỐC]
 
-2. **Nén sâu bằng LLMLingua (tùy chọn, cần GPU):** dùng lý thuyết **perplexity** — một mô hình
-   nhỏ đánh giá từ nào "ít thông tin" (dễ đoán) thì loại bỏ, giữ lại từ mang nhiều thông tin.
+    TIMEOUT[Timeout 5s] --> FALLBACK
+    ERROR[Lỗi nén] --> FALLBACK
 
-**Cơ chế an toàn (fail-safe):** nếu nén lỗi, quá 5 giây, hoặc nén xuống dưới 50% token gốc
-(nghi ngờ mất thông tin) → **vứt bản nén, dùng prompt gốc**. Thà không tiết kiệm còn hơn làm
-sai ý người dùng.
+    style DONE fill:#15803d,color:#fff
+    style FALLBACK fill:#b45309,color:#fff
+```
+
+**Lý thuyết Perplexity:** từ "dễ đoán" = ít thông tin = nén được. Ví dụ "Thủ đô của" rất dễ
+đoán tiếp theo là "Việt Nam" → có thể rút gọn; từ tên riêng, số liệu thì "bất ngờ" → giữ lại.
+
+---
 
 ### 5.7. Context Worker — "quản lý trí nhớ hội thoại dài"
 
-**Vấn đề:** Chat lâu → lịch sử dài → vượt giới hạn token của model.
+```mermaid
+flowchart TD
+    HIST[Lịch sử hội thoại\n5000 tokens] --> CHECK{Vượt ngưỡng\n2000 tokens?}
 
-**Lý thuyết — chiến lược lai "Summary + K-Recent":**
-- Giữ nguyên **K tin nhắn gần nhất** (mặc định 6) — vì gần đây thường quan trọng nhất.
-- **Tóm tắt** các tin cũ hơn thành một đoạn ngắn.
-- Prompt gửi đi = `[tóm tắt cũ] + [K tin gần nhất] + [câu hỏi mới]`.
+    CHECK -->|Không| SEND[Gửi nguyên vẹn\ntới Provider]
+    CHECK -->|Có| SPLIT[Tách lịch sử]
 
-Điểm kỹ thuật quan trọng — **xử lý bất đồng bộ:**
-- Việc tóm tắt tốn thời gian nên được đẩy vào **hàng đợi RabbitMQ** để làm nền, **không chặn**
-  request chính.
-- Nếu tóm tắt chưa xong/lỗi → dùng tạm lịch sử **cắt bớt** (ưu tiên tin gần nhất) để request
-  vẫn chạy.
-- Tóm tắt xong được **lưu lại tái dùng** cho các lượt sau, tránh tóm tắt lặp.
+    SPLIT --> OLD[Tin cũ\n&gt; 6 tin gần nhất]
+    SPLIT --> RECENT[K=6 tin gần nhất]
+
+    OLD -->|Đẩy vào RabbitMQ\nxử lý nền · không block| WORKER[Celery Worker\nTóm tắt bằng LLM]
+    WORKER -->|Xong| SAVE[Lưu tóm tắt\ntheo session]
+
+    RECENT --> BUILD[Dựng Prompt]
+    SAVE -->|Tóm tắt sẵn| BUILD
+    OLD -->|Tóm tắt chưa xong| TRUNCATE[Cắt bớt lịch sử\n≤ ngưỡng token]
+    TRUNCATE --> BUILD
+
+    BUILD --> FINAL["[tóm tắt] + [6 tin gần] + [câu mới]\n→ Router"]
+
+    style BUILD fill:#4f46e5,color:#fff
+    style FINAL fill:#15803d,color:#fff
+```
+
+**Chiến lược lai Summary + K-Recent:** giữ ngữ cảnh quan trọng nhất (gần đây) + tóm lược quá
+khứ → model không bị quên mạch hội thoại mà cũng không vượt giới hạn token.
+
+---
 
 ### 5.8. RAG Plugin — "trả lời dựa trên tài liệu của bạn"
 
-**RAG = Retrieval-Augmented Generation** (sinh câu trả lời có bổ trợ truy xuất).
+**RAG = Retrieval-Augmented Generation**
 
-**Vấn đề:** Model không biết dữ liệu riêng của bạn (tài liệu nội bộ, sổ tay công ty).
+#### A. Nạp tài liệu (Ingest)
 
-**Quy trình 2 giai đoạn:**
+```mermaid
+flowchart LR
+    DOC[Tài liệu\nPDF·DOCX·TXT·MD\n≤ 50MB] --> VALID{Validate\nđịnh dạng & kích thước}
+    VALID -->|Không hợp lệ| ERR[❌ Từ chối · lỗi OpenAI]
+    VALID -->|OK| CHUNK[Chunk\n512 tokens\noverlap 64]
+    CHUNK --> EMBED[Embedding\nFastEmbed · CPU]
+    EMBED -->|Lỗi ở bất kỳ chunk| ABORT[❌ Hủy toàn bộ\ntính nguyên tử]
+    EMBED -->|Thành công| STORE[Lưu Qdrant\ntheo Tenant]
 
-**A. Nạp tài liệu (ingest):**
-1. Nhận file (PDF/DOCX/TXT/MD, ≤ 50MB).
-2. **Chunk** — cắt thành đoạn nhỏ (512 token, chồng lấp 64 token). Chồng lấp để không cắt đứt
-   ý ở ranh giới đoạn.
-3. Tạo embedding cho từng đoạn (cục bộ).
-4. Lưu vào **Qdrant** (vector DB) theo tenant.
-   - Tính nguyên tử: nếu embedding lỗi giữa chừng → hủy toàn bộ, không lưu nửa vời.
+    style ERR fill:#dc2626,color:#fff
+    style ABORT fill:#dc2626,color:#fff
+    style STORE fill:#15803d,color:#fff
+```
 
-**B. Truy vấn (retrieve) — mẫu "Retrieve → Re-rank":**
-1. Từ câu hỏi, lấy tối đa **20 đoạn ứng viên** gần nghĩa nhất từ Qdrant (truy xuất thô, nhanh).
-2. **Re-ranker** (bge-reranker-base qua ONNX, chạy cục bộ) chấm điểm lại kỹ hơn, chọn ra
-   **top 3** đoạn tốt nhất.
-3. Chèn 3 đoạn này vào ngữ cảnh gửi cho model.
+#### B. Truy vấn — mẫu Retrieve → Re-rank
 
-Tại sao 2 tầng? Vector search nhanh nhưng thô; re-ranker chính xác nhưng chậm. Kết hợp: dùng
-vector lọc nhanh còn 20, rồi re-ranker tinh lọc còn 3. Đây là cân bằng **tốc độ vs độ chính xác**.
+```mermaid
+flowchart LR
+    Q[Câu hỏi] --> VEC[Tính Embedding]
+    VEC --> FETCH[Lấy 20 đoạn ứng viên\ntừ Qdrant\ncùng Tenant]
+    FETCH --> RERANK[Re-ranker\nbge-reranker-base · ONNX · CPU\nChấm điểm kỹ hơn]
+    RERANK --> TOP3[Top 3 đoạn\nchính xác nhất]
+    TOP3 --> CTX[Chèn vào Context\ngửi tới Model]
+
+    style FETCH fill:#b45309,color:#fff
+    style RERANK fill:#4f46e5,color:#fff
+    style TOP3 fill:#15803d,color:#fff
+```
+
+**Tại sao 2 tầng?**
+- Vector search: **nhanh** nhưng thô → lấy 20 ứng viên.
+- Re-ranker: **chính xác** nhưng chậm → tinh lọc còn 3.
+- Kết hợp = cân bằng tốc độ vs độ chính xác.
+
+---
 
 ### 5.9. Streaming (SSE) — "trả lời từng chữ"
 
-**Vấn đề:** Chờ cả câu trả lời dài mới hiện ra thì UX kém.
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant GW as Cloak Gate
+    participant P as Provider
 
-**Lý thuyết — Server-Sent Events (SSE):** một kết nối HTTP giữ mở, server đẩy dữ liệu thành
-từng **chunk** (mẩu nhỏ) theo thời gian thực. `Content-Type: text/event-stream`.
+    C->>GW: POST /v1/chat/completions\nstream: true
+    GW->>P: Forward request
 
-Cloak Gate **chuyển tiếp nguyên vẹn** từng chunk từ provider tới client theo đúng thứ tự,
-không sửa, không gộp. Kết thúc bằng sự kiện đặc biệt `data: [DONE]`.
+    Note over GW,P: Kết nối HTTP giữ mở
 
-Xử lý lỗi giữa luồng: nếu chunk đầu quá 30s không tới, hoặc luồng đứt giữa chừng → gửi một
-chunk lỗi rồi đóng, và **không** gửi `[DONE]` (để client biết là lỗi chứ không phải kết thúc
-bình thường). Nếu client ngắt kết nối → hủy request tới provider để khỏi lãng phí.
+    P-->>GW: chunk 1: {"delta": "Hà"}
+    GW-->>C: data: {"delta": "Hà"}
+
+    P-->>GW: chunk 2: {"delta": " Nội"}
+    GW-->>C: data: {"delta": " Nội"}
+
+    P-->>GW: chunk N: ...
+    GW-->>C: data: ...
+
+    P-->>GW: [stream end]
+    GW-->>C: data: [DONE]
+
+    Note over GW,C: Nếu lỗi giữa chừng → gửi chunk lỗi,\nĐỌNG gửi [DONE], đóng luồng
+    Note over C,GW: Nếu client ngắt → hủy request tới Provider\ntrong vòng 5 giây
+```
+
+Chunk được chuyển tiếp **nguyên vẹn, theo thứ tự, không gộp**. `[DONE]` chỉ gửi khi kết thúc
+bình thường — client dùng điều này để phân biệt hoàn tất vs lỗi.
+
+---
 
 ### 5.10. Observability — "đo lường để biết hiệu quả"
 
-**Lý thuyết — Prometheus:** một chuẩn thu thập **metrics** (số đo). Ứng dụng phơi bày số liệu
-tại endpoint `/metrics`, Prometheus định kỳ đến "hút" về, Grafana vẽ biểu đồ.
+```mermaid
+graph LR
+    subgraph CloakGate["Cloak Gate"]
+        GW[API Gateway]
+        GW -->|ghi| M1[cache_hits_total\ncounter]
+        GW -->|ghi| M2[cache_misses_total\ncounter]
+        GW -->|ghi| M3[provider_429_total\ncounter · nhãn provider]
+        GW -->|ghi| M4[tokens_saved_total\ncounter · nhãn nguồn]
+        GW -->|ghi| M5[request_latency_ms\nhistogram · nhãn provider]
+    end
 
-Các loại metric dùng ở đây:
-- **Counter** (bộ đếm, chỉ tăng): số cache hit/miss, số lỗi 429 theo provider, tổng token tiết kiệm.
-- **Histogram** (phân bố): độ trễ request theo provider (để tính p50, p95, p99).
+    subgraph Monitor["Monitoring Stack"]
+        PROM[Prometheus\nscrape /metrics mỗi 15s]
+        GRAF[Grafana\nDashboard]
+    end
 
-Nguyên tắc: **lỗi ghi metric không được làm hỏng request** (fail-open). Đo lường là phụ trợ.
+    M1 & M2 & M3 & M4 & M5 -->|GET /metrics| PROM
+    PROM --> GRAF
+
+    style PROM fill:#e85d04,color:#fff
+    style GRAF fill:#1e3a5f,color:#fff
+```
+
+**Nguyên tắc fail-open:** lỗi ghi metric → bỏ qua, **không làm hỏng request**. Đo lường là
+phụ trợ, không phải điều kiện bắt buộc để phục vụ user.
+
+---
 
 ### 5.11. Alerting — "báo động khi có sự cố"
 
-Khi tỷ lệ lỗi của một provider vượt ngưỡng (mặc định ≥ 50% trên ít nhất 20 request trong 5
-phút) → gửi cảnh báo qua webhook **Telegram/Discord**.
+```mermaid
+flowchart TD
+    WINDOW[Cửa sổ 5 phút\ntheo dõi lỗi Provider] --> CALC[Tính tỷ lệ lỗi\n= lỗi / tổng request]
+    CALC --> CHECK{≥ 20 request\nvà tỷ lệ lỗi ≥ 50%?}
 
-Cơ chế chống spam:
-- **Retry:** gửi thất bại thì thử lại (mặc định 3 lần, cách 30s).
-- **Cooldown:** không gửi cảnh báo trùng cho cùng provider trong khoảng lặng (mặc định 15 phút),
-  tránh "bão thông báo".
+    CHECK -->|Không| WAIT[Tiếp tục theo dõi]
+    CHECK -->|Có| COOL{Đang trong\ncooldown 15 phút?}
+
+    COOL -->|Có| SKIP[Bỏ qua\nchống spam]
+    COOL -->|Không| SEND[Gửi Webhook\nTelegram / Discord]
+
+    SEND -->|Thành công| RESET[Bắt đầu cooldown 15 phút]
+    SEND -->|Thất bại| RETRY[Retry tối đa 3 lần\ncách 30s]
+    RETRY -->|Vẫn thất bại| LOG[Ghi log\ndừng gửi sự kiện này]
+
+    style SEND fill:#4f46e5,color:#fff
+    style SKIP fill:#b45309,color:#fff
+    style LOG fill:#dc2626,color:#fff
+```
+
+---
 
 ### 5.12. Config & Quản lý bí mật
 
-- Mọi thứ khai báo ở **một file config**: danh sách provider, mapping model, ngưỡng cache, nén...
-- **Provider Key lấy từ biến môi trường / secret file**, KHÔNG nhúng trong code.
-- **Fail-fast:** nếu config thiếu trường, sai định dạng, hoặc thiếu key khi khởi động → hệ thống
-  **dừng ngay**, không mở cổng, và báo lỗi rõ ràng (nhưng **không in giá trị bí mật** ra log).
+```mermaid
+flowchart TD
+    START[Cloak Gate khởi động] --> LOAD[Đọc config.yaml]
+    LOAD --> VAL{Config hợp lệ?}
+
+    VAL -->|Thiếu trường / sai định dạng| FAIL1[❌ Dừng khởi động\nLog: tên trường bị lỗi\nKHÔNG in giá trị bí mật]
+    VAL -->|OK| KEYS[Nạp Provider Keys\ntừ ENV / secret file]
+
+    KEYS --> KVAL{Tìm thấy\ntất cả keys?}
+    KVAL -->|Thiếu key| FAIL2[❌ Dừng khởi động\nLog: tên key bị thiếu\nKHÔNG in giá trị]
+    KVAL -->|OK| READY[✅ Mở cổng\nSẵn sàng nhận request]
+
+    style FAIL1 fill:#dc2626,color:#fff
+    style FAIL2 fill:#dc2626,color:#fff
+    style READY fill:#15803d,color:#fff
+```
+
+**Fail-fast:** sai config → chết sớm có lỗi rõ ràng, tốt hơn là chạy dở rồi lỗi giữa chừng.
+
+---
 
 ### 5.13. Xử lý lỗi chuẩn hóa
 
-**Vấn đề:** Mỗi provider trả lỗi một kiểu. Code client sẽ vỡ nếu định dạng lỗi khác nhau.
+```mermaid
+graph TB
+    subgraph Sources["Nguồn lỗi"]
+        E1[Body không phải JSON]
+        E2[Thiếu trường bắt buộc]
+        E3[Virtual Key sai / hết hạn]
+        E4[Model không tồn tại]
+        E5[Vượt hạn mức]
+        E6[Cạn fallback]
+        E7[Lỗi upstream Provider]
+        E8[Lỗi nội bộ]
+    end
 
-**Giải pháp:** Mọi lỗi được `Error_Mapper` bọc về **đúng định dạng lỗi OpenAI**:
+    subgraph Mapper["Error_Mapper"]
+        EM[Chuẩn hóa về\nđịnh dạng OpenAI\n+ request_id\n- KHÔNG lộ key/stack trace]
+    end
 
-```json
-{ "error": { "message": "...", "type": "...", "param": null, "code": null } }
+    subgraph Output["Phản hồi client"]
+        R400[400 invalid_request_error]
+        R401[401 authentication_error]
+        R404[404 model not found]
+        R429[429 rate_limit_error]
+        R500[500 api_error]
+        R502[502 api_error]
+    end
+
+    E1 & E2 --> EM --> R400
+    E3 --> EM --> R401
+    E4 --> EM --> R404
+    E5 --> EM --> R429
+    E8 --> EM --> R500
+    E6 & E7 --> EM --> R502
+
+    style EM fill:#4f46e5,color:#fff
 ```
-
-Mã HTTP khớp với loại lỗi (400/401/404/429/500/502). Có kèm `request_id` để truy vết. Và
-**tuyệt đối không lộ** API key, stack trace, hay thông tin cấu hình nội bộ trong phản hồi lỗi.
 
 ---
 
 ## 6. Ngăn xếp công nghệ (Tech Stack) và lý do chọn
 
-| Thành phần | Công nghệ | Vì sao chọn |
-| --- | --- | --- |
-| API Gateway | Python + FastAPI + LiteLLM | Async hiệu năng cao; LiteLLM chuẩn hóa nhiều provider |
-| Cache | Redis + FastEmbed | Redis cực nhanh; FastEmbed nhúng cục bộ, chi phí 0 token |
-| Vector DB | Qdrant | Chuyên cho vector search, hỗ trợ lọc theo tenant |
-| Re-ranker | bge-reranker-base qua ONNX | Chạy cục bộ trên CPU, không tốn token |
-| Hàng đợi | RabbitMQ + Celery | Tách tác vụ nền (tóm tắt) khỏi luồng chính |
-| Nén sâu | LLMLingua | Nén dựa trên perplexity, tùy chọn GPU |
-| Đo lường | Prometheus + Grafana | Chuẩn công nghiệp cho metrics + dashboard |
-| Đóng gói | Docker Compose | Triển khai một lệnh |
+```mermaid
+graph TB
+    subgraph Stack["Tech Stack v2.0"]
+        direction LR
+        GW["🐍 FastAPI + LiteLLM\nAsync · multi-provider adapter"]
+        CACHE["⚡ Redis + FastEmbed\nCache nhanh · embed local CPU"]
+        VDB["🔍 Qdrant gRPC\nVector search · tenant filter"]
+        RERANK["🎯 bge-reranker + ONNX\nRe-rank cục bộ CPU"]
+        MQ["🐇 RabbitMQ + Celery\nTách tác vụ nền"]
+        COMPRESS["✂️ LLMLingua\nNén perplexity · GPU tuỳ chọn"]
+        OBS["📊 Prometheus + Grafana\nMetrics chuẩn công nghiệp"]
+        INFRA["🐳 Docker Compose\n1 lệnh triển khai"]
+    end
+```
 
-Triết lý chung: **đẩy chi phí về phần cứng cục bộ (CPU/GPU của bạn) thay vì token API bên
-ngoài.** Embedding, re-ranking, nén heuristic đều chạy tại chỗ — tốn điện chứ không tốn tiền API.
+**Triết lý chung:** đẩy chi phí AI phụ trợ (embedding, re-ranking, nén) về **phần cứng cục
+bộ** — tốn điện thay vì tốn token API bên ngoài.
 
 ---
 
-## 7. Các khái niệm lý thuyết cốt lõi (tóm tắt để ghi nhớ)
+## 7. Bảng tra cứu khái niệm lý thuyết
 
 | Khái niệm | Một câu giải thích |
 | --- | --- |
@@ -360,38 +606,51 @@ ngoài.** Embedding, re-ranking, nén heuristic đều chạy tại chỗ — t�
 | **Perplexity** | Độ "bất ngờ" của từ; từ dễ đoán = ít thông tin = nén được |
 | **SSE (streaming)** | Server đẩy dữ liệu từng mẩu qua kết nối giữ mở |
 | **Tenant isolation** | Cô lập dữ liệu giữa các khách hàng khác nhau |
-| **Fail-open vs Fail-fast** | Lỗi phụ trợ thì bỏ qua (open); lỗi cấu hình thì dừng ngay (fast) |
+| **Fail-open** | Lỗi thành phần phụ trợ → bỏ qua, request vẫn chạy |
+| **Fail-fast** | Lỗi cấu hình khi khởi động → dừng ngay, báo rõ nguyên nhân |
 | **Observability** | Đo lường hệ thống qua metrics/logs để hiểu hành vi |
-| **Idempotency / Determinism** | Cùng input cho cùng output (điều kiện để cache & gộp) |
+| **Idempotency / Determinism** | Cùng input cho cùng output — điều kiện để cache & gộp request |
+| **Single-flight** | Kỹ thuật chỉ thực thi một lần cho nhiều request trùng nhau |
+| **Graceful degradation** | Chất lượng giảm có kiểm soát thay vì dừng hẳn khi có sự cố |
 
 ---
 
 ## 8. Luồng đi của một request — kể lại thành câu chuyện
 
-Giả sử ứng dụng của bạn hỏi "Thủ đô Việt Nam là gì?":
+```mermaid
+sequenceDiagram
+    participant App as Ứng dụng
+    participant GW as Cloak Gate
+    participant Cache as Semantic Cache
+    participant Router as Router
+    participant PA as Provider A
+    participant PB as Provider B (fallback)
 
-1. Request đến gateway kèm **Virtual Key**. Gateway xác thực → hợp lệ, gắn **Tenant**.
-2. Kiểm tra định dạng OpenAI → đúng chuẩn.
-3. **Collapser** kiểm tra: có ai đang hỏi y hệt không? Không → đi tiếp.
-4. **Cache** tính embedding, tìm câu tương tự trong tenant. Cosine 0.95 ≥ 0.92 → **Cache Hit!**
-   Trả kết quả cũ ngay, **không gọi provider**, tiết kiệm token + độ trễ. Ghi metric hit.
+    App->>GW: "Thủ đô VN là gì?" + Virtual Key
+    GW->>GW: ✅ Xác thực key → Tenant A
+    GW->>GW: ✅ Schema đúng định dạng OpenAI
 
-Nếu là câu mới lạ (Cache Miss):
-5. **Context Worker** kiểm tra lịch sử có quá dài không → nếu có thì tóm tắt (nền).
-6. **Compressor** nén prompt để giảm token.
-7. **Router** chọn key còn nhiều hạn mức nhất, gọi provider.
-   - Provider A trả 429 → phạt cooldown, thử **fallback** sang B.
-   - B trả về 200 thành công.
-8. Kết quả được **lưu vào cache** (cho lần sau), **ghi metric** độ trễ, rồi trả về client
-   đúng **định dạng OpenAI**.
-
-Mọi lỗi trên đường đi đều được bọc về định dạng lỗi OpenAI chuẩn, kèm `request_id`, và không
-bao giờ để lộ khóa thật.
+    GW->>Cache: Tìm câu tương tự (cosine ≥ 0.92)?
+    alt Cache HIT (cosine = 0.95)
+        Cache-->>App: ⚡ Trả kết quả cũ — không gọi provider
+    else Cache MISS
+        GW->>GW: Nén prompt (−8%)
+        GW->>Router: Chọn key tốt nhất
+        Router->>PA: Gọi Provider A
+        PA-->>Router: ❌ 429 Too Many Requests
+        Router->>Router: Cooldown Provider A 60s
+        Router->>PB: Fallback → Provider B
+        PB-->>Router: ✅ 200 "Hà Nội"
+        Router->>Cache: Lưu vào cache (TTL 3600s)
+        Router-->>App: Response chuẩn OpenAI + request_id
+    end
+```
 
 ---
 
 ## 9. Ghi nhớ một câu
 
-> **Cloak Gate là một lớp proxy thông minh, tương thích OpenAI ở cổng vào, đa provider ở cổng
-> ra — bảo vệ API key, tiết kiệm token & độ trễ bằng cache/nén/gộp request, tăng độ bền bằng
-> routing + fallback, và đẩy chi phí AI phụ trợ về phần cứng cục bộ thay vì token bên ngoài.**
+> **Cloak Gate là một lớp proxy thông minh, tương thích OpenAI ở cổng vào, đa provider ở
+> cổng ra — bảo vệ API key bằng Virtual Key & Tenant isolation, tiết kiệm token & độ trễ
+> bằng semantic cache / nén prompt / request collapsing, tăng độ bền bằng stateful routing
+> và fallback động, và đẩy chi phí AI phụ trợ về phần cứng cục bộ thay vì token bên ngoài.**
