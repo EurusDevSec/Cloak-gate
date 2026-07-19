@@ -24,6 +24,8 @@ là ``UnavailablePipeline`` trả lỗi 503 an toàn; các thành phần sau s�
 
 from __future__ import annotations
 
+import os
+import logging
 import time
 import uuid
 from typing import Any, AsyncIterator, Mapping, Protocol, runtime_checkable
@@ -37,6 +39,9 @@ from app.components.health_service import HealthService
 from app.components.observability_service import ObservabilityService
 from app.components.schema_validator import SchemaValidationError, SchemaValidator
 from app.models.core import Config, Tenant
+
+logger = logging.getLogger("cloak_gate.gateway")
+
 
 # ID header phản hồi để truy vết (R15.6).
 _REQUEST_ID_HEADER = "x-request-id"
@@ -470,6 +475,163 @@ def _register_routes(app: FastAPI) -> None:
         )
 
 
+def build_default_app() -> FastAPI:
+    config_path = os.environ.get("CONFIG_PATH", "config.yaml")
+
+    # If the config file does not exist, build the gateway with mock/unavailable pipeline
+    # (keeps it safe for tests or when config is not yet supplied)
+    if not os.path.exists(config_path):
+        return create_app()
+
+    try:
+        # 1. Load config and secrets
+        from app.components.config_loader import ConfigLoader
+        config_loader = ConfigLoader()
+        config = config_loader.load(config_path, os.environ)
+        secret_manager = config_loader.secret_manager
+
+        # 2. Initialize Redis client
+        import redis.asyncio as aioredis
+        redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+        redis_client = aioredis.from_url(redis_url)
+
+        # 3. Initialize Qdrant / Vector Store
+        from qdrant_client import QdrantClient
+        from app.components.rag_plugin import QdrantVectorStore
+        qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
+        qdrant_client = QdrantClient(url=qdrant_url)
+        vector_store = QdrantVectorStore(client=qdrant_client)
+
+        # 4. Instantiate services
+        error_mapper = ErrorMapper()
+        observability = ObservabilityService()
+
+        # Webhook sender for alerting (R12)
+        from app.components.alerting_service import AlertingService, HttpxWebhookSender
+        webhook_url = os.environ.get("ALERT_WEBHOOK_URL")
+        webhook_sender = HttpxWebhookSender(webhook_url) if webhook_url else None
+        alerting = AlertingService(sender=webhook_sender)
+
+        from app.components.router import Router
+        router = Router.from_config(config)
+
+        from app.components.request_collapser import RequestCollapser
+        request_collapser = RequestCollapser()
+
+        # Embedder for cache and RAG (R7.1, R10.1)
+        from app.components.embedding_engine import EmbeddingEngine
+        embedding_engine = EmbeddingEngine()
+
+        from app.components.semantic_cache import SemanticCache
+        semantic_cache = SemanticCache(
+            redis=redis_client,
+            embedder=embedding_engine,
+            threshold=config.cache_threshold,
+            default_ttl_s=config.cache_ttl_s,
+            observability=observability
+        )
+
+        from app.components.rag_plugin import RAGPlugin
+        rag_plugin = RAGPlugin(
+            vector_store=vector_store,
+            embedding_engine=embedding_engine,
+            error_mapper=error_mapper
+        )
+
+        from app.components.context_worker import ContextWorker
+        context_worker = ContextWorker(
+            token_threshold=config.context_token_threshold,
+            k_recent=config.context_k_recent,
+            summary_timeout_s=config.summary_timeout_s
+        )
+
+        from app.components.prompt_compressor import PromptCompressor
+        prompt_compressor = PromptCompressor(
+            metrics=observability,
+            min_ratio=config.compression_min_ratio
+        )
+
+        from app.components.streaming_handler import StreamingHandler
+        streaming_handler = StreamingHandler(error_mapper=error_mapper)
+
+        # 5. Build pipeline
+        from app.pipeline import CloakGatePipeline
+        pipeline = CloakGatePipeline(
+            config=config,
+            router=router,
+            request_collapser=request_collapser,
+            semantic_cache=semantic_cache,
+            rag_plugin=rag_plugin,
+            context_worker=context_worker,
+            prompt_compressor=prompt_compressor,
+            streaming_handler=streaming_handler,
+            observability=observability,
+            alerting=alerting,
+            error_mapper=error_mapper,
+            secret_manager=secret_manager,
+            qdrant_client=qdrant_client
+        )
+
+        # 6. Configure health check probes (R13.5)
+        health_service = HealthService()
+
+        # API_Gateway probe (always True)
+        async def _probe_gateway() -> bool:
+            return True
+        health_service.register_probe("API_Gateway", _probe_gateway)
+
+        # Redis probe
+        async def _probe_redis() -> bool:
+            try:
+                await redis_client.ping()
+                return True
+            except Exception:
+                return False
+        health_service.register_probe("Redis", _probe_redis)
+
+        # Qdrant probe
+        async def _probe_qdrant() -> bool:
+            try:
+                qdrant_client.get_collections()
+                return True
+            except Exception:
+                return False
+        health_service.register_probe("Vector_DB", _probe_qdrant)
+
+        # Celery/Message broker probe
+        async def _probe_broker() -> bool:
+            try:
+                broker_url = os.environ.get("RABBITMQ_URL", "amqp://localhost:5672//")
+                from celery import Celery
+                cel_app = Celery(broker=broker_url)
+                with cel_app.connection() as conn:
+                    conn.connect()
+                return True
+            except Exception:
+                return False
+        health_service.register_probe("message broker", _probe_broker)
+
+        # 7. Create app
+        auth_middleware = AuthMiddleware()
+        schema_validator = SchemaValidator()
+        model_registry = build_model_registry_from_config(config)
+
+        return create_app(
+            auth_middleware=auth_middleware,
+            error_mapper=error_mapper,
+            observability=observability,
+            schema_validator=schema_validator,
+            model_registry=model_registry,
+            pipeline=pipeline,
+            health_service=health_service,
+            config=config
+        )
+    except Exception as exc:
+        logger.exception("Failed to build Cloak Gate pipeline during initialization, fail-fast")
+        raise exc
+
+
 # App mặc định ở cấp module để chạy ``uvicorn app.gateway:app`` (dùng phụ thuộc
 # mặc định an toàn; sẽ được cấu hình đầy đủ khi nối pipeline ở task tích hợp).
-app = create_app()
+app = build_default_app()
+

@@ -255,7 +255,7 @@ Các sub-task kiểm thử được đánh dấu `*` (tùy chọn, có thể b�
     - **Property 37: Nén ghi nhận metric token trước/sau/tỷ lệ**
     - **Validates: Requirements 8.4**
 
-- [ ] 13. Triển khai Router (rate-limit-aware + fallback)
+- [x] 13. Triển khai Router (rate-limit-aware + fallback)
   - [x] 13.1 Triển khai theo dõi trạng thái rate limit
     - Viết `on_response_headers` (cập nhật remaining_requests/tokens <=1s), `on_request_sent` (giảm 1, không âm), `on_rate_limited` (cooldown + remaining=0); khởi tạo trạng thái bằng hạn mức cấu hình
     - _Requirements: 3.1, 3.2, 3.3, 3.6, 3.7_
@@ -264,7 +264,7 @@ Các sub-task kiểm thử được đánh dấu `*` (tùy chọn, có thể b�
     - Viết `select_key`: loại key cooldown/remaining==0, chọn hạn mức khả dụng cao nhất, tie-break `registration_order` nhỏ nhất, trả None (kích hoạt fallback) khi không còn ứng viên
     - _Requirements: 3.4, 3.5_
 
-  - [-] 13.3 Triển khai Fallback_Executor
+  - [x] 13.3 Triển khai Fallback_Executor
     - Viết `execute_with_fallback`: thử tuần tự theo thứ tự khai báo, retry với 429/5xx/timeout(30s)/lỗi mạng, dừng khi 2xx, giới hạn max_retries [1..10] default 3, cạn danh sách -> 502, không có fallback -> lỗi gốc không retry
     - _Requirements: 4.2, 4.3, 4.4, 4.5, 4.6, 4.7_
 
@@ -391,8 +391,8 @@ Các sub-task kiểm thử được đánh dấu `*` (tùy chọn, có thể b�
     - `docker compose up` gateway sẵn sàng <=120s (R14.2), volume bền vững sau restart (R14.3), `/health` không sẵn sàng khi phụ thuộc lỗi (R14.6), smoke test docker-compose khai báo đủ dịch vụ/healthcheck/restart (R14.1, R14.4, R14.5)
     - _Requirements: 14.1, 14.2, 14.3, 14.4, 14.5, 14.6_
 
-- [ ] 19. Tích hợp và nối pipeline
-  - [~] 19.1 Nối toàn bộ pipeline request
+- [x] 19. Tích hợp và nối pipeline
+  - [x] 19.1 Nối toàn bộ pipeline request
     - Kết nối API_Gateway → Auth → Schema_Validator → Request_Collapser → Semantic_Cache → RAG_Plugin → Context_Worker → Prompt_Compressor → Router → Streaming_Handler theo thứ tự thiết kế; nối Observability và Alerting; mỗi bước bỏ qua khi không đủ điều kiện và chuyển tiếp nguyên vẹn
     - _Requirements: 1.4, 1.5, 2.5, 3.4, 4.2, 5.2, 6.1, 7.3, 8.1, 9.3, 10.4_
 
@@ -400,7 +400,7 @@ Các sub-task kiểm thử được đánh dấu `*` (tùy chọn, có thể b�
     - Kiểm thử luồng đầy đủ với Provider/Redis/Qdrant/RabbitMQ mock: cache hit path, cache miss + fallback path, streaming path, RAG path
     - _Requirements: 1.4, 5.2, 7.3, 10.4_
 
-- [~] 20. Checkpoint cuối - Đảm bảo tất cả test qua
+- [x] 20. Checkpoint cuối - Đảm bảo tất cả test qua
   - Ensure all tests pass, ask the user if questions arise.
 
 ## Notes

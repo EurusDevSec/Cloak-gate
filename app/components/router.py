@@ -41,6 +41,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 
+import httpx
+
 from app.components.error_mapper import ErrorMapper
 from app.models.core import (
     Config,
@@ -49,6 +51,19 @@ from app.models.core import (
     ProviderKeyConfig,
     ProviderKeyState,
 )
+
+
+class NoKeysAvailableError(Exception):
+    """Nâng lên khi không có Provider_Key nào khả dụng cho model yêu cầu."""
+    pass
+
+
+class AllProvidersFailedError(Exception):
+    """Nâng lên khi mọi mục trong fallback chain đều thất bại."""
+    def __init__(self, message: str, errors: list[str]) -> None:
+        super().__init__(message)
+        self.errors = errors
+
 
 # Tên header hạn mức do Provider trả về (so khớp không phân biệt hoa/thường).
 _HDR_REMAINING_REQUESTS = "x-ratelimit-remaining-requests"
@@ -287,3 +302,157 @@ class Router:
             available,
             key=lambda state: (state.available_score(), -state.registration_order),
         )
+
+    async def execute_with_fallback(
+        self,
+        requested_model: str,
+        fallback_chain: list[FallbackEntry] | None,
+        api_call_func: Callable[[ProviderKeyState, str], Awaitable[Any]],
+        max_fallback_retries: int | None = None,
+        now: datetime | None = None,
+    ) -> Any:
+        """Thực thi fallback động giữa các Provider (R4).
+
+        Quy trình xử lý:
+          1. Thử gọi API với model gốc (`requested_model`) bằng Provider_Key tốt
+             nhất được chọn qua `select_key(requested_model)`.
+          2. Nếu cuộc gọi thành công (HTTP 2xx) -> trả kết quả.
+          3. Nếu cuộc gọi lỗi (429/5xx/timeout/network error) HOẶC không có key nào
+             khả dụng cho model gốc, Router sẽ bắt đầu thử danh sách fallback.
+          4. Thử tuần tự các mục trong `fallback_chain` theo đúng thứ tự khai báo.
+          5. Với mỗi mục fallback, chọn Provider_Key khả dụng cho provider và model
+             tương ứng, sau đó thực hiện gọi API.
+          6. Dừng ngay khi một cuộc gọi thành công (HTTP 2xx).
+          7. Giới hạn tổng số lần thử fallback theo `max_fallback_retries` cấu hình
+             (1..10, mặc định 3).
+          8. Nếu cạn danh sách fallback hoặc đạt giới hạn số lần thử fallback mà
+             vẫn thất bại -> Nâng lỗi AllProvidersFailedError.
+          9. Nếu không có cấu hình fallback (chain rỗng/None) -> Nâng lỗi gốc từ
+             Provider đầu tiên mà không thử lại.
+        """
+        if now is None:
+            now = datetime.now(timezone.utc)
+
+        if max_fallback_retries is None:
+            max_fallback_retries = DEFAULT_MAX_FALLBACK_RETRIES
+        max_fallback_retries = max(
+            MIN_FALLBACK_RETRIES, min(max_fallback_retries, MAX_FALLBACK_RETRIES)
+        )
+
+        primary_state = self.select_key(requested_model, now=now)
+        primary_failed = False
+        primary_exc = None
+
+        if primary_state is not None:
+            self.on_request_sent(primary_state.key_id)
+            try:
+                result = await asyncio.wait_for(
+                    api_call_func(primary_state, requested_model),
+                    timeout=DEFAULT_ATTEMPT_TIMEOUT_S,
+                )
+                return result
+            except Exception as exc:
+                primary_failed = True
+                primary_exc = exc
+                self._check_and_handle_429(primary_state.key_id, exc, now=now)
+                if not self._is_retryable_exception(exc):
+                    raise exc
+        else:
+            primary_failed = True
+            primary_exc = NoKeysAvailableError(
+                f"No available keys for model '{requested_model}'"
+            )
+
+        if not fallback_chain:
+            raise primary_exc
+
+        fallback_attempts = 0
+        fallback_errors = []
+        if primary_state:
+            fallback_errors.append(
+                f"Primary provider '{primary_state.provider}' (model '{requested_model}') failed: {primary_exc}"
+            )
+        else:
+            fallback_errors.append(str(primary_exc))
+
+        for entry in fallback_chain:
+            if fallback_attempts >= max_fallback_retries:
+                break
+
+            candidates = [
+                s for s in self._states.values() if s.provider == entry.provider
+            ]
+            state = self.select_key(entry.model, candidates=candidates, now=now)
+            if state is None:
+                continue
+
+            fallback_attempts += 1
+            self.on_request_sent(state.key_id)
+            try:
+                result = await asyncio.wait_for(
+                    api_call_func(state, entry.model),
+                    timeout=DEFAULT_ATTEMPT_TIMEOUT_S,
+                )
+                return result
+            except Exception as exc:
+                self._check_and_handle_429(state.key_id, exc, now=now)
+                fallback_errors.append(
+                    f"Fallback attempt {fallback_attempts} on '{state.provider}' (model '{entry.model}') failed: {exc}"
+                )
+                if not self._is_retryable_exception(exc):
+                    raise exc
+
+        raise AllProvidersFailedError(
+            f"All fallback providers failed or max retries ({max_fallback_retries}) reached.",
+            fallback_errors,
+        )
+
+    def _check_and_handle_429(
+        self,
+        key_id: str,
+        exc: Exception,
+        now: datetime | None = None,
+    ) -> bool:
+        """Kiểm tra nếu lỗi là 429 và đưa key vào cooldown (R3.6)."""
+        status_code = None
+        if hasattr(exc, "status_code") and isinstance(exc.status_code, int):
+            status_code = exc.status_code
+        elif hasattr(exc, "response") and exc.response is not None:
+            response = exc.response
+            if hasattr(response, "status_code") and isinstance(response.status_code, int):
+                status_code = response.status_code
+
+        if status_code == 429 or "RateLimitError" in type(exc).__name__:
+            self.on_rate_limited(key_id, now=now)
+            return True
+        return False
+
+    def _is_retryable_exception(self, exc: Exception) -> bool:
+        """Kiểm tra xem ngoại lệ có thể retry/fallback hay không (R4.2, R4.3)."""
+        if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+            return True
+
+        exc_name = type(exc).__name__
+        if "Timeout" in exc_name or "Connection" in exc_name or "APIConnectionError" in exc_name:
+            return True
+
+        status_code = None
+        if hasattr(exc, "status_code") and isinstance(exc.status_code, int):
+            status_code = exc.status_code
+        elif hasattr(exc, "response") and exc.response is not None:
+            response = exc.response
+            if hasattr(response, "status_code") and isinstance(response.status_code, int):
+                status_code = response.status_code
+
+        if status_code is not None:
+            return status_code == 429 or (500 <= status_code < 600)
+
+        import httpx
+        if isinstance(exc, httpx.RequestError):
+            return True
+
+        if isinstance(exc, (ConnectionError, OSError)):
+            return True
+
+        return False
+
