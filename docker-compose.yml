@@ -108,6 +108,37 @@ services:
         condition: on-failure
         max_attempts: 3
 
+  # -------------------------------------------------------------------------
+  # Console (frontend React + TypeScript + Cloudscape) cho Cloak Gate Console.
+  #
+  # `docker compose up` chạy Console cùng ngăn xếp (R10.4). Console phục vụ trên
+  # cổng 5173 và kết nối tới Console_Backend (nhúng trong api_gateway) qua biến
+  # môi trường VITE_CONSOLE_BACKEND_URL (proxy `/v1`).
+  #
+  # LƯU Ý BẢO MẬT: dev/preview-server của Console không xác thực ở tầng
+  # dev-server; kiểm soát truy cập thực thi ở tầng API qua Virtual_Key.
+  # -------------------------------------------------------------------------
+  console:
+    container_name: cloak-gate-console
+    build:
+      context: ./console
+      dockerfile: Dockerfile
+    image: cloak-gate/console:latest
+    environment:
+      # Base URL tới Console_Backend (dùng tên service nội bộ + APP_PORT).
+      VITE_CONSOLE_BACKEND_URL: http://api_gateway:${APP_PORT:-8000}
+    ports:
+      # Ánh xạ cổng dev/preview của Console ra host.
+      - "5173:5173"
+    depends_on:
+      # Khởi động sau khi API_Gateway (chứa Console_Backend) đã sẵn sàng.
+      - api_gateway
+    restart: on-failure:3
+    deploy:
+      restart_policy:
+        condition: on-failure
+        max_attempts: 3
+
 # Volume bền vững cho dữ liệu sống sót qua restart (R14.3).
 volumes:
   redis_data:

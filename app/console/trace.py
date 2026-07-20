@@ -11,9 +11,17 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Iterable, Protocol, runtime_checkable
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Iterable,
+    Literal,
+    Protocol,
+    runtime_checkable,
+)
 
-from app.console.models import DecisionTrace, StageRecord, TraceSummary
+from app.console.models import DecisionTrace, StageName, StageRecord, TraceSummary
 
 __all__ = [
     "DecisionTrace",
@@ -21,6 +29,8 @@ __all__ = [
     "TraceSummary",
     "TraceStore",
     "SecretRedactor",
+    "TraceBuilder",
+    "TraceRecorder",
 ]
 
 logger = logging.getLogger(__name__)
@@ -397,3 +407,274 @@ class SecretRedactor:
         if not isinstance(key, str):
             return False
         return key.strip().lower() in _SENSITIVE_FIELD_NAMES
+
+
+# ---------------------------------------------------------------------------
+# Trace_Recorder (R1, R3)
+# ---------------------------------------------------------------------------
+
+# Nguồn cung cấp secret đã biết: hoặc một iterable trực tiếp, hoặc một callable
+# trả về iterable (ví dụ ``SecretManager.list_secret_values``). Cho phép inject
+# lười (lazy) để mỗi lần finalize lấy danh sách secret mới nhất.
+KnownSecretsSource = Callable[[], Iterable[str]] | Iterable[str] | None
+
+# Các trạng thái stage hợp lệ dùng chung.
+_CACHE_HIT = "hit"
+_CACHE_MISS = "miss"
+
+# Tên trường trong metrics của router có thể vô tình mang giá trị key thật.
+# Trace_Recorder chỉ chấp nhận ``key_id`` cho router; các trường này bị loại bỏ
+# ngay khi ghi để bảo đảm giá trị Provider_Key không bao giờ đi vào trace (R3.1).
+_ROUTER_FORBIDDEN_FIELDS = frozenset(
+    {
+        "key",
+        "key_value",
+        "api_key",
+        "apikey",
+        "provider_key",
+        "providerkey",
+        "secret",
+        "value",
+    }
+)
+
+
+def cache_status_for(similarity: float, threshold: float) -> Literal["hit", "miss"]:
+    """Áp quy tắc hit theo ngưỡng cosine (R1.4).
+
+    Trả ``"hit"`` khi ``similarity >= threshold`` (kể cả khi cả hai bằng 0.0),
+    ngược lại ``"miss"``.
+    """
+    return _CACHE_HIT if similarity >= threshold else _CACHE_MISS
+
+
+def compression_ratio(tokens_before: int, tokens_after: int) -> float:
+    """Tính tỷ lệ nén thực từ số token trước/sau (R1.7, R1.8).
+
+    Trả ``tokens_after / tokens_before`` khi cả hai dương (thuộc (0.0, 1.0] nếu
+    ``tokens_after <= tokens_before``). Trả đúng ``0.0`` khi nén thất bại hoặc
+    tạo ra 0 token (``tokens_after <= 0`` hoặc ``tokens_before <= 0``) — chấp
+    nhận giá trị nằm ngoài khoảng (0.0, 1.0] theo R1.8.
+    """
+    if tokens_before <= 0 or tokens_after <= 0:
+        return 0.0
+    return tokens_after / tokens_before
+
+
+class TraceBuilder:
+    """Tích lũy StageRecord + metadata của một request để lắp ráp DecisionTrace.
+
+    Được ``TraceRecorder.start`` tạo ra và gắn với ``request_id``/``tenant_id``.
+    Các stage được thêm dần qua ``TraceRecorder.record_stage``; khi hoàn tất,
+    ``build`` tạo ra một ``DecisionTrace`` bất biến kèm ``TraceSummary``.
+    """
+
+    def __init__(
+        self,
+        request_id: str,
+        tenant_id: str,
+        mode: Literal["baseline", "optimized"],
+        created_at: datetime,
+    ) -> None:
+        self.request_id = request_id
+        self.tenant_id = tenant_id
+        self.mode = mode
+        self.created_at = created_at
+        self.stages: list[StageRecord] = []
+
+    def add_stage(self, record: StageRecord) -> None:
+        """Thêm một StageRecord vào builder (theo thứ tự xử lý của pipeline)."""
+        self.stages.append(record)
+
+    def build(self, summary: TraceSummary) -> DecisionTrace:
+        """Lắp ráp một ``DecisionTrace`` từ metadata + stages đã tích lũy."""
+        return DecisionTrace(
+            request_id=self.request_id,
+            tenant_id=self.tenant_id,
+            mode=self.mode,
+            created_at=self.created_at,
+            stages=list(self.stages),
+            summary=summary,
+        )
+
+
+class TraceRecorder:
+    """Thu thập sự kiện từng stage và lắp ráp thành ``DecisionTrace`` (R1, R3).
+
+    Tham số khởi tạo (tiêm phụ thuộc để dễ test):
+      - ``store``        : ``TraceStore`` để lưu trace đã che bí mật.
+      - ``redactor``     : ``SecretRedactor`` chạy trước khi lưu (R3).
+      - ``retention_s``  : retention khi lưu (giây), mặc định 86400.
+      - ``known_secrets``: iterable secret đã biết hoặc callable trả về iterable
+        (ví dụ từ ``SecretManager``). Được giải quyết lười mỗi lần ``finalize``.
+
+    Trace_Recorder KHÔNG bao giờ nhận hay lưu giá trị Provider_Key; Router chỉ
+    cung cấp ``key_id`` (R3.1). ``finalize`` chạy Secret_Redactor trên toàn bộ
+    nội dung trace trước khi lưu, và nuốt mọi lỗi lưu trữ để không gián đoạn
+    request chính (R2.6).
+    """
+
+    def __init__(
+        self,
+        store: TraceStore,
+        redactor: SecretRedactor,
+        *,
+        retention_s: int = DEFAULT_TRACE_RETENTION_S,
+        known_secrets: KnownSecretsSource = None,
+    ) -> None:
+        self._store = store
+        self._redactor = redactor
+        self._retention_s = retention_s
+        self._known_secrets = known_secrets
+
+    # -- API công khai -----------------------------------------------------------
+
+    def start(
+        self,
+        request_id: str,
+        tenant_id: str,
+        mode: Literal["baseline", "optimized"],
+    ) -> TraceBuilder:
+        """Khởi tạo một ``TraceBuilder`` gắn với ``request_id`` và Tenant (R1.1)."""
+        return TraceBuilder(
+            request_id=request_id,
+            tenant_id=tenant_id,
+            mode=mode,
+            created_at=datetime.now(timezone.utc),
+        )
+
+    def record_stage(
+        self,
+        builder: TraceBuilder,
+        stage: StageName,
+        status: str,
+        reason: str | None = None,
+        metrics: dict | None = None,
+    ) -> None:
+        """Ghi trạng thái + số liệu thật cho một stage (applied/skipped/hit/miss).
+
+        Số liệu (``metrics``) đến từ đối tượng kết quả thật của stage (R1.11).
+        Với stage ``router``, mọi trường có thể chứa giá trị key thật bị loại bỏ
+        — chỉ ``key_id`` được giữ lại (R3.1). Với ``prompt_compressor``, tỷ lệ
+        nén được chuẩn hóa về 0.0 khi nén thất bại/0 token (R1.8).
+        """
+        safe_metrics = dict(metrics) if metrics else {}
+
+        if stage == "router":
+            safe_metrics = self._sanitize_router_metrics(safe_metrics)
+        elif stage == "prompt_compressor":
+            safe_metrics = self._normalize_compression_metrics(safe_metrics)
+
+        builder.add_stage(
+            StageRecord(
+                stage=stage,
+                status=status,
+                reason=reason,
+                metrics=safe_metrics,
+            )
+        )
+
+    def record_cache_stage(
+        self,
+        builder: TraceBuilder,
+        *,
+        similarity: float,
+        threshold: float,
+        tokens_saved: int,
+    ) -> None:
+        """Tiện ích ghi stage Semantic_Cache áp đúng quy tắc hit (R1.3, R1.4).
+
+        Suy ra ``status`` từ ``similarity``/``threshold`` bằng quy tắc
+        ``similarity >= threshold`` -> ``"hit"`` (kể cả 0.0/0.0), rồi ghi kèm
+        ``tokens_saved`` (số nguyên không âm).
+        """
+        status = cache_status_for(similarity, threshold)
+        self.record_stage(
+            builder,
+            "semantic_cache",
+            status,
+            metrics={
+                "similarity": similarity,
+                "threshold": threshold,
+                "tokens_saved": tokens_saved,
+            },
+        )
+
+    async def finalize(self, builder: TraceBuilder, summary: TraceSummary) -> None:
+        """Che bí mật (Secret_Redactor) rồi lưu vào Trace_Store (R2.6, R3).
+
+        Mọi lỗi trong quá trình che/lưu bị nuốt và ghi log — KHÔNG re-raise — để
+        luồng xử lý request chính không bao giờ bị gián đoạn vì lý do trace.
+        """
+        try:
+            trace = builder.build(summary)
+            redacted = self._redact_trace(trace)
+            await self._store.put(redacted, self._retention_s)
+        except Exception:  # noqa: BLE001 - fail-safe (R2.6)
+            logger.warning(
+                "Không lưu được Decision_Trace (bỏ qua để không gián đoạn request)",
+                exc_info=True,
+            )
+
+    # -- Nội bộ ------------------------------------------------------------------
+
+    def _sanitize_router_metrics(self, metrics: dict) -> dict:
+        """Loại mọi trường có thể mang giá trị key thật khỏi metrics router (R3.1)."""
+        return {
+            k: v
+            for k, v in metrics.items()
+            if not (isinstance(k, str) and k.strip().lower() in _ROUTER_FORBIDDEN_FIELDS)
+        }
+
+    def _normalize_compression_metrics(self, metrics: dict) -> dict:
+        """Chuẩn hóa ``ratio`` của Prompt_Compressor theo token trước/sau (R1.8)."""
+        result = dict(metrics)
+        if "tokens_before" in result and "tokens_after" in result:
+            try:
+                result["ratio"] = compression_ratio(
+                    int(result["tokens_before"]),
+                    int(result["tokens_after"]),
+                )
+            except (TypeError, ValueError):
+                # Số token không hợp lệ -> coi như nén thất bại (R1.8).
+                result["ratio"] = 0.0
+        return result
+
+    def _resolve_known_secrets(self) -> list[str]:
+        """Giải quyết nguồn secret (iterable hoặc callable) thành danh sách str."""
+        source = self._known_secrets
+        if source is None:
+            return []
+        if callable(source):
+            try:
+                source = source()
+            except Exception:  # noqa: BLE001 - không để lỗi nguồn secret chặn finalize
+                logger.warning("Không lấy được danh sách secret đã biết", exc_info=True)
+                return []
+        return [s for s in source if isinstance(s, str) and s]
+
+    def _redact_trace(self, trace: DecisionTrace) -> DecisionTrace:
+        """Chạy Secret_Redactor trên nội dung trace, giữ nguyên cấu trúc (R3).
+
+        Chỉ che các phần có thể chứa văn bản tự do/bí mật (``reason`` và
+        ``metrics`` từng stage). Các trường định danh (``request_id``,
+        ``tenant_id``, ``mode``, ``created_at``) và summary số học được giữ nguyên.
+        """
+        secrets = self._resolve_known_secrets()
+        redacted_stages = [
+            StageRecord(
+                stage=s.stage,
+                status=s.status,
+                reason=self._redactor.redact(s.reason, secrets),
+                metrics=self._redactor.redact(s.metrics, secrets),
+            )
+            for s in trace.stages
+        ]
+        return DecisionTrace(
+            request_id=trace.request_id,
+            tenant_id=trace.tenant_id,
+            mode=trace.mode,
+            created_at=trace.created_at,
+            stages=redacted_stages,
+            summary=trace.summary,
+        )

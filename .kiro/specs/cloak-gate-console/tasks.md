@@ -18,8 +18,8 @@ Nguyên tắc thực thi:
   - Thêm phụ thuộc dev `hypothesis` và (nếu chưa có) `cryptography` cho Secret_Store vào `requirements-dev.txt` / `requirements.txt`.
   - _Requirements: 1.2, 1.3, 1.5, 1.6, 1.7, 1.9, 1.10, 5.2, 7.3, 8.1, 8.3, 9.2, 13.1, 15.1_
 
-- [ ] 2. Hiện thực Secret_Redactor (che bí mật trong trace/log)
-  - [-] 2.1 Viết class `SecretRedactor` với `redact(payload, known_secrets)`
+- [x] 2. Hiện thực Secret_Redactor (che bí mật trong trace/log)
+  - [x] 2.1 Viết class `SecretRedactor` với `redact(payload, known_secrets)`
     - Hai chiến lược: so khớp danh sách secret đã biết từ SecretManager và regex mẫu key phổ biến (`sk-...`, `AIza...`).
     - Không bao giờ ném lỗi hay từ chối payload; loại trừ stack trace/cấu hình nội bộ khỏi trace.
     - _Requirements: 3.1, 3.2, 3.3, 3.5, 9.4, 15.3_
@@ -30,8 +30,8 @@ Nguyên tắc thực thi:
     - **Property 10: Redaction không bao giờ từ chối trace**
     - **Validates: Requirements 3.4**
 
-- [ ] 3. Hiện thực Trace_Store (lưu trữ + retention + cách ly tenant)
-  - [-] 3.1 Viết class `TraceStore` với `put(trace, retention_s)` và `get(request_id, tenant_id)`
+- [x] 3. Hiện thực Trace_Store (lưu trữ + retention + cách ly tenant)
+  - [x] 3.1 Viết class `TraceStore` với `put(trace, retention_s)` và `get(request_id, tenant_id)`
     - Redis (tái dùng instance cache) + fallback in-memory; khóa mang tiền tố tenant.
     - Retention mặc định 86400s (`trace_retention_s`); trace quá hạn bị loại khỏi truy vấn (so `now - created_at >= retention_s`) nhưng KHÔNG xóa vật lý.
     - _Requirements: 2.2, 2.4, 2.5_
@@ -42,13 +42,13 @@ Nguyên tắc thực thi:
     - **Property 7: Cách ly Tenant khi truy vấn trace**
     - **Validates: Requirements 2.5**
 
-- [ ] 4. Hiện thực Trace_Recorder và nối hook vào pipeline
-  - [~] 4.1 Viết class `TraceRecorder` (`start`, `record_stage`, `finalize`)
+- [x] 4. Hiện thực Trace_Recorder và nối hook vào pipeline
+  - [x] 4.1 Viết class `TraceRecorder` (`start`, `record_stage`, `finalize`)
     - Lắp ráp `DecisionTrace` từ đối tượng kết quả thật từng stage; chỉ nhận `key_id` (không nhận giá trị key).
     - `finalize` chạy Secret_Redactor rồi lưu vào Trace_Store; bọc lỗi lưu trữ (fail-safe) để không gián đoạn request chính.
     - Áp quy tắc hit: `similarity >= threshold` → `"hit"` (kể cả 0.0/0.0); `ratio == 0.0` khi nén thất bại/0 token.
     - _Requirements: 1.1, 1.4, 1.8, 1.11, 2.6, 3.1_
-  - [~] 4.2 Gắn Trace_Recorder vào `CloakGatePipeline` dạng hook/observer tùy chọn
+  - [x] 4.2 Gắn Trace_Recorder vào `CloakGatePipeline` dạng hook/observer tùy chọn
     - Inject qua constructor; khi không bật, pipeline chạy y như cũ (không đổi hành vi mặc định).
     - Phát `record_stage` sau mỗi stage (collapser, cache, RAG, context, compressor, router) với số liệu thật; gọi `finalize` sau khi hoàn tất request, không chặn luồng chính.
     - Đính `x-request-id` (đã có middleware) và ghi summary (`provider_calls`, `estimated_cost_usd`, `latency_ms`).
@@ -72,20 +72,20 @@ Nguyên tắc thực thi:
     - **Property 36: Không xâm lấn hành vi pipeline mặc định**
     - **Validates: Requirements 15.5**
 
-- [ ] 5. Hiện thực Trace_API (`GET /v1/trace/{request_id}`)
-  - [~] 5.1 Viết endpoint trace trả `DecisionTrace` JSON, yêu cầu Virtual_Key
+- [x] 5. Hiện thực Trace_API (`GET /v1/trace/{request_id}`)
+  - [x] 5.1 Viết endpoint trace trả `DecisionTrace` JSON, yêu cầu Virtual_Key
     - 200 khi hợp lệ (đã che bí mật); 404 qua `Error_Mapper` (`not_found_error`) khi không tồn tại/quá hạn hoặc thuộc tenant khác.
     - _Requirements: 2.2, 2.3, 2.4, 2.5, 11.1_
   - [ ]* 5.2 Viết property test trace không tồn tại/quá hạn trả 404
     - **Property 6: Trace không tồn tại hoặc quá hạn trả về 404**
     - **Validates: Requirements 2.3, 2.4**
 
-- [ ] 6. Hiện thực Mode_Resolver và tích hợp Baseline_Mode vào pipeline
-  - [-] 6.1 Viết `RequestOverrides` và `ModeResolver.resolve(headers, body)`
+- [x] 6. Hiện thực Mode_Resolver và tích hợp Baseline_Mode vào pipeline
+  - [x] 6.1 Viết `RequestOverrides` và `ModeResolver.resolve(headers, body)`
     - `baseline` khi header `X-Cloak-Mode == "baseline"` hoặc `body.cloak_baseline == true`; ngược lại `optimized` với overrides rỗng.
     - `RequestOverrides.baseline()` tắt cả năm tối ưu.
     - _Requirements: 4.5_
-  - [~] 6.2 Cho pipeline đọc `RequestOverrides` theo phạm vi request
+  - [x] 6.2 Cho pipeline đọc `RequestOverrides` theo phạm vi request
     - Mỗi stage kiểm cờ tương ứng trước khi chạy; Baseline tắt cache/collapser/compressor/context/RAG và KHÔNG tham vấn/ghi Semantic_Cache.
     - Không mutate `Config` toàn cục; giữ nguyên xác thực Virtual_Key; ghi mỗi stage tối ưu là `skipped` reason `"baseline mode"`.
     - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.6, 15.5_
@@ -102,8 +102,8 @@ Nguyên tắc thực thi:
     - **Property 14: Baseline_Mode giữ nguyên yêu cầu xác thực**
     - **Validates: Requirements 4.6**
 
-- [ ] 7. Hiện thực Quality_Scorer
-  - [-] 7.1 Viết class `QualityScorer` với `score_cosine` và `score_llm_judge`
+- [x] 7. Hiện thực Quality_Scorer
+  - [x] 7.1 Viết class `QualityScorer` với `score_cosine` và `score_llm_judge`
     - Cosine dùng Embedding_Engine cục bộ, ánh xạ [-1,1] → [0,1] bằng `(c+1)/2` rồi kẹp biên; LLM-judge chuẩn hóa về [0,1].
     - Trả `None` khi không tính được (để Console hiển thị "chưa có điểm chất lượng").
     - _Requirements: 6.2, 6.3, 6.4, 6.5_
@@ -111,8 +111,8 @@ Nguyên tắc thực thi:
     - **Property 19: Quality_Score luôn chuẩn hóa trong [0.0, 1.0]**
     - **Validates: Requirements 6.2, 6.4**
 
-- [ ] 8. Hiện thực Comparison_Engine
-  - [~] 8.1 Viết `ComparisonEngine.run(request_body, tenant, iterations, timeout_s)`
+- [x] 8. Hiện thực Comparison_Engine
+  - [x] 8.1 Viết `ComparisonEngine.run(request_body, tenant, iterations, timeout_s)`
     - Chạy request R lần ở Baseline_Mode và R lần ở Optimized_Mode qua pipeline in-process; đọc số liệu từ Decision_Trace thật.
     - Tổng hợp p50/p95 latency, prompt_tokens, cost, provider_calls, success_rate, số 429; tính `delta = optimized - baseline`; đính Quality_Score khi cả hai chế độ thành công; chế độ timeout/lỗi → `failed` + `failure_reason`, bỏ Quality_Score.
     - _Requirements: 5.1, 5.2, 5.3, 5.4, 5.5, 5.6_
@@ -129,8 +129,8 @@ Nguyên tắc thực thi:
     - **Property 18: Điều kiện đính kèm Quality_Score cho Comparison_Run**
     - **Validates: Requirements 5.4, 5.6**
 
-- [ ] 9. Hiện thực Stress_Test_Runner
-  - [~] 9.1 Viết `StressTestRunner.run(...)` và `cancel(handle)`
+- [x] 9. Hiện thực Stress_Test_Runner
+  - [x] 9.1 Viết `StressTestRunner.run(...)` và `cancel(handle)`
     - Xác thực tham số: `N` nguyên dương, `duplicate_ratio` ∈ [0.0,1.0], `concurrency` nguyên dương.
     - Bắn N request Baseline (một key) và N request Optimized (nhiều key + routing/fallback) với giới hạn `concurrency`; phát tiến độ `completed/N`; đọc số liệu từ trace thật; hỗ trợ hủy giữa chừng (dừng phát request mới, báo cáo `completed`).
     - _Requirements: 7.1, 7.2, 7.3, 7.4, 7.5, 7.6_
@@ -147,14 +147,14 @@ Nguyên tắc thực thi:
     - **Property 24: Hủy Stress_Test dừng phát request mới**
     - **Validates: Requirements 7.6**
 
-- [ ] 10. Hiện thực Settings_Service và Secret_Store
-  - [-] 10.1 Viết class `SecretStore` (`encrypt_and_put`, `decrypt_in_memory`)
+- [x] 10. Hiện thực Settings_Service và Secret_Store
+  - [x] 10.1 Viết class `SecretStore` (`encrypt_and_put`, `decrypt_in_memory`)
     - Mã hóa at rest (Fernet/AES-GCM); giải mã chỉ trong bộ nhớ server; cấu trúc lưu sẵn sàng cô lập theo tenant về sau; không nhúng key trong mã nguồn.
     - _Requirements: 9.1, 9.5, 9.6, 9.7_
   - [ ]* 10.2 Viết property test round-trip mã hóa Provider_Key at rest
     - **Property 28: Round-trip mã hóa Provider_Key at rest**
     - **Validates: Requirements 9.1**
-  - [~] 10.3 Viết class `SettingsService` (`save_profile`, `get_profile_masked`)
+  - [x] 10.3 Viết class `SettingsService` (`save_profile`, `get_profile_masked`)
     - Kiểm trường bắt buộc; thiếu → từ chối, không ghi key nào. `base_url` sai định dạng vẫn lưu. Ghi cấu hình + key mã hóa vào Secret_Store rồi reload Router (không restart). Trả profile dạng che `••••abcd`; không truyền key đầy đủ về client; không log key đầy đủ.
     - _Requirements: 8.1, 8.3, 8.4, 8.5, 8.6, 8.7, 9.2, 9.3, 9.4_
   - [ ]* 10.4 Viết property test round-trip lưu/đọc Provider_Profile (không gồm giá trị key)
@@ -173,16 +173,16 @@ Nguyên tắc thực thi:
     - Gemini/DeepSeek/Qwen/GLM với `base_url` tương ứng (R8.2); ghi cấu hình + reload Router dùng ngay không restart (R8.4, R8.7); cho phép giá trị key đầy đủ trong lúc nhập trước khi submit (R9.3).
     - _Requirements: 8.2, 8.4, 8.7, 9.3_
 
-- [ ] 11. Hiện thực Applicability_Evaluator
-  - [~] 11.1 Viết `ApplicabilityEvaluator.cache_applicable(temperature)`
+- [x] 11. Hiện thực Applicability_Evaluator
+  - [x] 11.1 Viết `ApplicabilityEvaluator.cache_applicable(temperature)`
     - CHỈ dựa trên `temperature`: `> 0` → không áp dụng (Semantic_Cache, Request_Collapser) kèm reason "kết quả không xác định"; `== 0` → áp dụng, bất kể nguồn không xác định khác.
     - _Requirements: 14.1, 14.2_
   - [ ]* 11.2 Viết property test khả năng áp dụng chỉ phụ thuộc temperature
     - **Property 33: Khả năng áp dụng chỉ phụ thuộc temperature**
     - **Validates: Requirements 14.1, 14.2**
 
-- [ ] 12. Hiện thực Savings_Aggregator và view-model logic
-  - [~] 12.1 Viết `SavingsAggregator` tổng hợp tiết kiệm từ trace trong cửa sổ thời gian
+- [x] 12. Hiện thực Savings_Aggregator và view-model logic
+  - [x] 12.1 Viết `SavingsAggregator` tổng hợp tiết kiệm từ trace trong cửa sổ thời gian
     - Cộng dồn token/chi phí tiết kiệm; phân tách theo nguồn (cache hit / nén prompt) khớp metric Observability; kỹ thuật không tạo tiết kiệm → 0 kèm `not_applicable_reason`; đính `source_request_ids` truy vết về trace thật; empty/error state khi thiếu dữ liệu thật.
     - _Requirements: 13.1, 13.2, 13.4, 13.5, 13.6, 14.4, 14.5_
   - [ ]* 12.2 Viết property test tổng hợp tiết kiệm bằng cộng dồn trace trong cửa sổ
@@ -194,7 +194,7 @@ Nguyên tắc thực thi:
   - [ ]* 12.4 Viết property test mỗi giá trị lợi ích truy vết được về trace nguồn
     - **Property 34: Mỗi giá trị lợi ích truy vết được về trace nguồn**
     - **Validates: Requirements 14.5**
-  - [~] 12.5 Viết view-model builder cho hiển thị tiết kiệm+chất lượng và trực quan hóa trace
+  - [x] 12.5 Viết view-model builder cho hiển thị tiết kiệm+chất lượng và trực quan hóa trace
     - Mọi view-model tiết kiệm luôn kèm chỉ báo chất lượng (số hoặc "chưa có điểm chất lượng"), không ẩn số tiết kiệm.
     - View-model trace hiển thị stage theo đúng thứ tự pipeline, số liệu bằng đúng giá trị lưu trong trace, không thêm số liệu không có nguồn.
     - _Requirements: 6.1, 6.5, 6.6, 11.1, 11.4, 11.5, 12.5, 13.3_
@@ -205,8 +205,8 @@ Nguyên tắc thực thi:
     - **Property 30: Hiển thị số liệu trace trung thực**
     - **Validates: Requirements 11.1, 11.4, 11.5**
 
-- [ ] 13. Nối Console_Backend router vào ứng dụng FastAPI
-  - [~] 13.1 Đăng ký các router Console_Backend qua `create_app(...)`
+- [x] 13. Nối Console_Backend router vào ứng dụng FastAPI
+  - [x] 13.1 Đăng ký các router Console_Backend qua `create_app(...)`
     - Comparison_API (Playground/Comparison_Run), StressTest_API (kèm hủy + tiến độ), Settings_API (Provider/Key), Savings endpoint; mọi phản hồi lỗi đi qua `Error_Mapper` (định dạng lỗi OpenAI, che key); không đổi hành vi các route `/v1/*` hiện có.
     - _Requirements: 5.1, 7.5, 7.6, 8.1, 10.5, 13.1, 15.1, 15.4, 15.5_
   - [ ]* 13.2 Viết property test mọi phản hồi lỗi của Console_Backend dùng định dạng lỗi OpenAI
@@ -216,31 +216,31 @@ Nguyên tắc thực thi:
     - Gửi `POST /v1/chat/completions` (mock LiteLLM), đọc `x-request-id`, `GET /v1/trace/{id}`, xác nhận số liệu bắt nguồn từ `CacheResult`/`CompressResult`/`ProviderKeyState`/Observability thật; Comparison_Run và Stress_Test in-process.
     - _Requirements: 1.11, 5.5, 7.4, 13.5, 15.2_
 
-- [~] 14. Checkpoint - Đảm bảo toàn bộ backend test pass
+- [x] 14. Checkpoint - Đảm bảo toàn bộ backend test pass
   - Ensure all tests pass, ask the user if questions arise.
 
-- [ ] 15. Thiết lập Console frontend (React + TypeScript (Vite) + Cloudscape)
-  - [~] 15.1 Scaffold ứng dụng Console và tích hợp docker compose
+- [x] 15. Thiết lập Console frontend (React + TypeScript (Vite) + Cloudscape)
+  - [x] 15.1 Scaffold ứng dụng Console và tích hợp docker compose
     - Khởi tạo React + TypeScript bằng Vite + AWS Cloudscape Design System; thêm service Console vào `docker-compose.yml` để `docker compose up` chạy cùng ngăn xếp và kết nối Console_Backend.
     - _Requirements: 10.1, 10.4_
-  - [~] 15.2 Viết lớp API client gọi Console_Backend
+  - [x] 15.2 Viết lớp API client gọi Console_Backend
     - Client gọi trace/comparison/stress/settings/savings; chỉ hiển thị dữ liệu từ backend, trạng thái loading khi chờ, không sinh dữ liệu giả; lỗi backend không lộ giá trị key.
     - _Requirements: 10.3, 10.5, 10.6_
 
-- [ ] 16. Hiện thực các trang Console và nối vào backend
-  - [~] 16.1 Viết Trace page
+- [x] 16. Hiện thực các trang Console và nối vào backend
+  - [x] 16.1 Viết Trace page
     - Chọn Request_Id → `GET /v1/trace/{id}`; vẽ stage theo thứ tự xử lý; phân biệt trực quan applied vs skipped; hiển thị reason kể cả khi trace mâu thuẫn; số liệu bằng đúng giá trị trace.
     - _Requirements: 11.1, 11.2, 11.3, 11.4, 11.5, 14.3_
-  - [~] 16.2 Viết Playground page
+  - [x] 16.2 Viết Playground page
     - Gửi prompt → Comparison_Run; hiển thị hai câu trả lời cạnh nhau; hiển thị Decision_Trace + delta metrics + Quality_Score; một chế độ lỗi vẫn hiển thị chế độ còn lại; token tiết kiệm kèm chỉ báo chất lượng.
     - _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5_
-  - [~] 16.3 Viết Stress_Test page
+  - [x] 16.3 Viết Stress_Test page
     - Cấu hình N/`duplicate_ratio`/`concurrency`; hiển thị tiến độ `completed/N` theo thời gian; hỗ trợ hủy; hiển thị kết quả hai chế độ (success_rate, số 429, thời gian, token tiết kiệm, cost, Quality_Score).
     - _Requirements: 7.5, 7.6_
-  - [~] 16.4 Viết Savings_Dashboard page
+  - [x] 16.4 Viết Savings_Dashboard page
     - Tổng token/chi phí tiết kiệm theo khoảng thời gian; phân tách theo nguồn; Quality_Score tổng hợp; 0 kèm lý do khi không áp dụng; dẫn dắt giá trị bằng routing+fallback cho workload sáng tạo; empty/error state khi thiếu dữ liệu thật; bổ trợ (không lặp) Grafana.
     - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.6, 14.3, 14.4, 14.5, 10.6_
-  - [~] 16.5 Viết Settings page
+  - [x] 16.5 Viết Settings page
     - Quản lý Provider_Profile và key; nhập mới hiển thị đầy đủ khi gõ, sau lưu chỉ hiển thị che `••••abcd`; lỗi không lộ giá trị key.
     - _Requirements: 8.1, 9.2, 9.3, 10.5_
   - [ ]* 16.6 Viết snapshot/component test cho Console
@@ -250,7 +250,7 @@ Nguyên tắc thực thi:
     - Console khởi động và kết nối Console_Backend; sự hiện diện các route trang; ngăn xếp React + TypeScript (Vite) + Cloudscape.
     - _Requirements: 10.1, 10.2, 10.4_
 
-- [~] 17. Checkpoint cuối - Đảm bảo toàn bộ test pass
+- [x] 17. Checkpoint cuối - Đảm bảo toàn bộ test pass
   - Ensure all tests pass, ask the user if questions arise.
 
 ## Notes

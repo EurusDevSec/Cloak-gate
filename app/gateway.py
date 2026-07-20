@@ -38,6 +38,9 @@ from app.components.error_mapper import ErrorMapper
 from app.components.health_service import HealthService
 from app.components.observability_service import ObservabilityService
 from app.components.schema_validator import SchemaValidationError, SchemaValidator
+from app.console.api import register_console_routers
+from app.console.mode import ModeResolver
+from app.console.trace import TraceStore
 from app.models.core import Config, Tenant
 
 logger = logging.getLogger("cloak_gate.gateway")
@@ -138,16 +141,18 @@ class RequestPipeline(Protocol):
     """
 
     async def chat_completion(
-        self, body: dict, tenant: Tenant, request_id: str
+        self, body: dict, tenant: Tenant, request_id: str, **kwargs: Any
     ) -> dict:
         ...
 
     def chat_completion_stream(
-        self, body: dict, tenant: Tenant, request_id: str
+        self, body: dict, tenant: Tenant, request_id: str, **kwargs: Any
     ) -> AsyncIterator[str]:
         ...
 
-    async def embeddings(self, body: dict, tenant: Tenant, request_id: str) -> dict:
+    async def embeddings(
+        self, body: dict, tenant: Tenant, request_id: str, **kwargs: Any
+    ) -> dict:
         ...
 
 
@@ -158,16 +163,20 @@ class UnavailablePipeline:
     503 theo định dạng OpenAI, không để lộ chi tiết nội bộ (R15.4).
     """
 
-    async def chat_completion(self, body: dict, tenant: Tenant, request_id: str) -> dict:
+    async def chat_completion(
+        self, body: dict, tenant: Tenant, request_id: str, **kwargs: Any
+    ) -> dict:
         raise PipelineUnavailable("Request pipeline is not configured yet.")
 
     async def chat_completion_stream(
-        self, body: dict, tenant: Tenant, request_id: str
+        self, body: dict, tenant: Tenant, request_id: str, **kwargs: Any
     ) -> AsyncIterator[str]:
         raise PipelineUnavailable("Request pipeline is not configured yet.")
         yield  # pragma: no cover - làm hàm trở thành async generator
 
-    async def embeddings(self, body: dict, tenant: Tenant, request_id: str) -> dict:
+    async def embeddings(
+        self, body: dict, tenant: Tenant, request_id: str, **kwargs: Any
+    ) -> dict:
         raise PipelineUnavailable("Request pipeline is not configured yet.")
 
 
@@ -186,12 +195,28 @@ def create_app(
     pipeline: RequestPipeline | None = None,
     health_service: HealthService | None = None,
     config: Config | None = None,
+    mode_resolver: ModeResolver | None = None,
+    trace_store: "TraceStore | None" = None,
+    comparison_engine: Any = None,
+    stress_runner: Any = None,
+    settings_service: Any = None,
+    savings_aggregator: Any = None,
+    savings_trace_source: Any = None,
 ) -> FastAPI:
     """Dựng và trả về FastAPI app của API_Gateway với các phụ thuộc được tiêm.
 
     Mọi phụ thuộc đều tùy chọn để dễ kiểm thử; giá trị mặc định an toàn được dùng
     khi không cung cấp. Nếu có ``config`` mà không có ``model_registry`` thì
     registry được dựng từ ``config``.
+
+    Các phụ thuộc Console_Backend (``trace_store``, ``comparison_engine``,
+    ``stress_runner``, ``settings_service``, ``savings_aggregator``,
+    ``savings_trace_source``) đều tùy chọn. Router Console CHỈ được đăng ký cho
+    những phụ thuộc được cung cấp (khác None); khi không cung cấp gì thì KHÔNG có
+    route Console nào và hành vi ``/v1/*`` hiện có giữ nguyên (R15.5). Khi đăng
+    ký, router dùng chính dependency ``_authenticate`` của gateway để thực thi
+    xác thực Virtual_Key như các route ``/v1/*`` (R8/R2) và cùng ``Error_Mapper``
+    để mọi phản hồi lỗi theo định dạng OpenAI (R15.4).
     """
     app = FastAPI(title="Cloak Gate", version="0.1.0")
 
@@ -208,10 +233,30 @@ def create_app(
     app.state.pipeline = pipeline or UnavailablePipeline()
     app.state.health_service = health_service or HealthService()
     app.state.config = config
+    # Optional Mode_Resolver (Console). Khi None, các route /v1/* giữ nguyên hành
+    # vi hiện tại: không phân giải Baseline_Mode và không truyền overrides/mode
+    # xuống pipeline (R15.5).
+    app.state.mode_resolver = mode_resolver
 
     _register_middleware(app)
     _register_exception_handlers(app)
     _register_routes(app)
+
+    # Đăng ký router Console_Backend khi có phụ thuộc tương ứng. Dùng chính
+    # `_authenticate` của gateway làm dependency xác thực (R8/R2) và cùng
+    # Error_Mapper của app (R15.4). Không cung cấp phụ thuộc -> không route nào
+    # được thêm, hành vi /v1/* giữ nguyên (R15.5).
+    register_console_routers(
+        app,
+        trace_store=trace_store,
+        comparison_engine=comparison_engine,
+        stress_runner=stress_runner,
+        settings_service=settings_service,
+        savings_aggregator=savings_aggregator,
+        savings_trace_source=savings_trace_source,
+        authenticate_dependency=_authenticate,
+        error_mapper=app.state.error_mapper,
+    )
     return app
 
 
@@ -341,6 +386,20 @@ def _schema_error_to_http(request: Request, exc: SchemaValidationError) -> Cloak
     return CloakGateHTTPError(status, payload)
 
 
+def _resolve_mode_kwargs(request: Request, body: dict) -> dict:
+    """Phân giải ``(mode, overrides)`` qua Mode_Resolver nếu được cấu hình.
+
+    Trả về dict kwargs để nối vào lời gọi pipeline. Khi không có Mode_Resolver
+    trên ``app.state`` (mặc định), trả về dict rỗng để giữ nguyên hành vi hiện
+    tại của các route ``/v1/*`` (backward compatible — R15.5).
+    """
+    mode_resolver: ModeResolver | None = getattr(request.app.state, "mode_resolver", None)
+    if mode_resolver is None:
+        return {}
+    mode, overrides = mode_resolver.resolve(request.headers, body)
+    return {"overrides": overrides, "mode": mode}
+
+
 def _ensure_model_supported(request: Request, model: str) -> None:
     """Kiểm tra model nằm trong ánh xạ cấu hình; nếu không -> 404 (R1.8, R15.3)."""
     registry: ModelRegistry = request.app.state.model_registry
@@ -385,18 +444,22 @@ def _register_routes(app: FastAPI) -> None:
 
         _ensure_model_supported(request, body["model"])
 
+        # Phân giải Baseline_Mode theo từng request nếu Mode_Resolver được cấu
+        # hình; ngược lại giữ nguyên hành vi cũ (không truyền overrides/mode).
+        extra = _resolve_mode_kwargs(request, body)
+
         stream = bool(body.get("stream", False))
         try:
             if stream:
                 # Streaming (R1.5, R6.1): trả SSE. Streaming_Handler (task 15) sẽ
                 # cung cấp generator chunk thực tế; ở đây chỉ nối luồng.
-                generator = pipeline.chat_completion_stream(body, tenant, request_id)
+                generator = pipeline.chat_completion_stream(body, tenant, request_id, **extra)
                 return StreamingResponse(
                     generator,
                     media_type="text/event-stream",
                     headers={_REQUEST_ID_HEADER: request_id},
                 )
-            result = await pipeline.chat_completion(body, tenant, request_id)
+            result = await pipeline.chat_completion(body, tenant, request_id, **extra)
             return JSONResponse(
                 status_code=200,
                 content=result,
@@ -419,8 +482,10 @@ def _register_routes(app: FastAPI) -> None:
 
         _ensure_model_supported(request, body["model"])
 
+        extra = _resolve_mode_kwargs(request, body)
+
         try:
-            result = await pipeline.embeddings(body, tenant, request_id)
+            result = await pipeline.embeddings(body, tenant, request_id, **extra)
             return JSONResponse(
                 status_code=200,
                 content=result,

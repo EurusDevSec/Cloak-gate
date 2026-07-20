@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import MutableMapping
+from typing import TYPE_CHECKING, Callable, MutableMapping
 
 from cryptography.fernet import Fernet
 
@@ -20,6 +21,10 @@ from app.console.models import (
     ProviderProfile,
     ProviderProfileView,
 )
+from app.models.core import ProviderKeyState
+
+if TYPE_CHECKING:  # pragma: no cover - chỉ phục vụ type-checker, tránh phụ thuộc cứng
+    from app.components.router import Router
 
 __all__ = [
     "MaskedKeyView",
@@ -27,6 +32,8 @@ __all__ = [
     "ProviderProfile",
     "ProviderProfileView",
     "SecretStore",
+    "SaveResult",
+    "SettingsService",
 ]
 
 logger = logging.getLogger("cloak_gate.console.settings")
@@ -181,3 +188,236 @@ class SecretStore:
         return f"SecretStore(stored_keys={len(self._backend)})"
 
     __str__ = __repr__
+
+
+# ---------------------------------------------------------------------------
+# Settings_Service (R8, R9)
+# ---------------------------------------------------------------------------
+
+# Ký tự che (bullet) dùng thống nhất với quy ước `••••abcd` của Console.
+_MASK_PREFIX = "\u2022\u2022\u2022\u2022"  # "••••"
+
+# Các trường bắt buộc của một ProviderProfile (R8.5).
+# base_url là bắt buộc PHẢI có mặt nhưng KHÔNG được validate định dạng (R8.6).
+_REQUIRED_PROFILE_FIELDS = ("profile_id", "provider_type", "base_url")
+
+
+def _mask_key_value(plaintext: str | None) -> str:
+    """Trả về dạng che `••••abcd` để lộ tối đa 4 ký tự cuối (R9.2).
+
+    Không bao giờ trả về giá trị đầy đủ. Nếu không có plaintext (ví dụ chưa lưu
+    được bí mật), chỉ trả về phần bullet.
+    """
+    if not plaintext:
+        return _MASK_PREFIX
+    return f"{_MASK_PREFIX}{plaintext[-4:]}"
+
+
+@dataclass
+class SaveResult:
+    """Kết quả của một lần lưu Provider_Profile (R8.5).
+
+    - ``ok``: True nếu lưu thành công.
+    - ``profile_id``: id profile đã lưu (None khi bị từ chối vì thiếu id).
+    - ``error``: thông điệp lỗi tổng quát khi bị từ chối.
+    - ``missing_fields``: danh sách tên trường bắt buộc bị thiếu (R8.5).
+    """
+
+    ok: bool
+    profile_id: str | None = None
+    error: str | None = None
+    missing_fields: list[str] = field(default_factory=list)
+
+
+class SettingsService:
+    """Quản lý Provider_Profile và Provider_Key nhập qua Console (R8, R9).
+
+    Service ghép nối lỏng lẻo (loose coupling) với phần còn lại của hệ thống qua
+    tiêm phụ thuộc ở constructor:
+
+    - ``secret_store``: :class:`SecretStore` để mã hóa at rest các giá trị key
+      (R9.1) và giải mã trong bộ nhớ khi cần suy ra phần che (R9.2).
+    - ``router``: (tùy chọn) đối tượng ``Router`` để reload trạng thái key mới
+      mà không cần khởi động lại (R8.7). Chỉ dùng khi ``reload_callback`` không
+      được cung cấp.
+    - ``reload_callback``: (tùy chọn) callable nhận ``ProviderProfile`` để reload
+      Router theo cách tùy biến; nếu có, nó thay thế cơ chế reload mặc định.
+    - ``profile_store``: (tùy chọn) mapping lưu cấu hình profile (kho cấu hình
+      của Cloak_Gate); mặc định là ``dict`` trong bộ nhớ.
+
+    Ghi chú về giá trị key (plaintext):
+
+        Dataclass :class:`ProviderProfile` KHÔNG mang giá trị bí mật; mỗi
+        :class:`ProviderKeyEntry` chỉ có ``key_id``/``quota``/``fallback_order``.
+        Do đó :meth:`save_profile` nhận thêm tham số ``key_values`` ánh xạ
+        ``key_id -> plaintext`` để mã hóa qua Secret_Store. Với MVP, service cho
+        phép lưu metadata profile và chỉ mã hóa những key_value được cung cấp;
+        key không có giá trị đi kèm vẫn được lưu ở phần cấu hình nhưng không có
+        bí mật trong Secret_Store.
+    """
+
+    def __init__(
+        self,
+        secret_store: SecretStore,
+        router: "Router | None" = None,
+        *,
+        reload_callback: Callable[[ProviderProfile], None] | None = None,
+        profile_store: MutableMapping[str, ProviderProfile] | None = None,
+    ) -> None:
+        self._secret_store = secret_store
+        self._router = router
+        self._reload_callback = reload_callback
+        self._profiles: MutableMapping[str, ProviderProfile] = (
+            profile_store if profile_store is not None else {}
+        )
+
+    # -- Lưu profile -------------------------------------------------------
+
+    def save_profile(
+        self,
+        profile: ProviderProfile,
+        key_values: dict[str, str] | None = None,
+    ) -> SaveResult:
+        """Lưu một Provider_Profile (R8.1, R8.3, R8.4, R8.5, R8.6, R8.7).
+
+        Quy trình:
+
+        1. **Kiểm tra trường bắt buộc TRƯỚC (R8.5):** nếu thiếu ``profile_id``,
+           ``provider_type`` hoặc ``base_url`` (rỗng/khoảng trắng), TỪ CHỐI ngay
+           và KHÔNG ghi bất kỳ giá trị Provider_Key nào vào Secret_Store. Trả về
+           :class:`SaveResult` với ``ok=False`` nêu rõ (các) trường bị thiếu.
+        2. **Không validate định dạng ``base_url`` (R8.6):** miễn là ``base_url``
+           có mặt, profile vẫn được lưu kể cả khi URL sai định dạng.
+        3. **Ghi cấu hình + key mã hóa (R8.4, R9.1):** lưu profile vào kho cấu
+           hình và mã hóa mỗi giá trị trong ``key_values`` qua
+           ``SecretStore.encrypt_and_put``.
+        4. **Reload Router (R8.7):** làm cho Router dùng được key mới mà không
+           cần khởi động lại.
+        """
+        missing = self._missing_required_fields(profile)
+        if missing:
+            # R8.5: từ chối và KHÔNG ghi bất kỳ key nào.
+            return SaveResult(
+                ok=False,
+                profile_id=(profile.profile_id or None),
+                error=(
+                    "Provider_Profile thiếu trường bắt buộc: "
+                    + ", ".join(missing)
+                ),
+                missing_fields=missing,
+            )
+
+        # base_url có thể sai định dạng nhưng vẫn được lưu (R8.6) — không validate.
+
+        # Ghi cấu hình vào kho cấu hình của Cloak_Gate (R8.4).
+        self._profiles[profile.profile_id] = profile
+
+        # Mã hóa at rest các giá trị key được cung cấp (R9.1). Không log plaintext.
+        if key_values:
+            declared_ids = {entry.key_id for entry in profile.keys}
+            for key_id, plaintext in key_values.items():
+                if key_id not in declared_ids:
+                    # Bỏ qua key_value không khai báo trong profile để tránh
+                    # lưu bí mật mồ côi; chỉ log key_id (không log giá trị).
+                    logger.warning(
+                        "save_profile: bỏ qua key_value cho key_id '%s' không khai "
+                        "báo trong profile '%s'",
+                        key_id,
+                        profile.profile_id,
+                    )
+                    continue
+                self._secret_store.encrypt_and_put(key_id, plaintext)
+
+        # Reload Router để dùng key mới ngay, không cần restart (R8.7).
+        self._reload_router(profile)
+
+        logger.info(
+            "save_profile: đã lưu Provider_Profile '%s' (provider_type=%s, %d key)",
+            profile.profile_id,
+            profile.provider_type,
+            len(profile.keys),
+        )
+        return SaveResult(ok=True, profile_id=profile.profile_id)
+
+    def _missing_required_fields(self, profile: ProviderProfile) -> list[str]:
+        """Trả về danh sách trường bắt buộc bị thiếu/rỗng (R8.5)."""
+        missing: list[str] = []
+        for name in _REQUIRED_PROFILE_FIELDS:
+            value = getattr(profile, name, None)
+            if value is None or (isinstance(value, str) and not value.strip()):
+                missing.append(name)
+        # keys phải là một danh sách hiện diện (cho phép rỗng cho MVP).
+        if profile.keys is None:
+            missing.append("keys")
+        return missing
+
+    def _reload_router(self, profile: ProviderProfile) -> None:
+        """Reload Router để sử dụng các Provider_Key mới (R8.7).
+
+        Ưu tiên ``reload_callback`` nếu được tiêm; ngược lại tự dựng
+        ``ProviderKeyState`` từ các entry của profile và ``register_state`` lên
+        Router đã tiêm. Lỗi reload được nuốt (log cảnh báo) để không làm hỏng
+        dữ liệu đã lưu — profile đã persist thành công.
+        """
+        try:
+            if self._reload_callback is not None:
+                self._reload_callback(profile)
+                return
+            if self._router is None:
+                return
+            for entry in profile.keys:
+                state = ProviderKeyState(
+                    key_id=entry.key_id,
+                    provider=profile.provider_type,
+                    registration_order=entry.fallback_order,
+                    models=[],
+                    remaining_requests=entry.quota,
+                    remaining_tokens=entry.quota,
+                    cooldown_until=None,
+                )
+                self._router.register_state(state)
+        except Exception:  # pragma: no cover - reload là best-effort (R8.7)
+            logger.warning(
+                "save_profile: reload Router cho profile '%s' thất bại; "
+                "cấu hình đã được lưu, sẽ áp dụng ở lần khởi tạo Router kế tiếp",
+                profile.profile_id,
+            )
+
+    # -- Đọc profile (dạng che) -------------------------------------------
+
+    def get_profile_masked(self, profile_id: str) -> ProviderProfileView:
+        """Trả về Provider_Profile với mọi key đã che (R9.2, R9.4).
+
+        Mỗi key được che dạng ``••••abcd`` (tối đa 4 ký tự cuối). Giá trị key
+        đầy đủ KHÔNG BAO GIỜ được đưa vào view trả về client. Phần che được suy
+        ra bằng cách giải mã trong bộ nhớ server (R9.5) rồi chỉ giữ 4 ký tự
+        cuối; nếu chưa lưu bí mật cho key, view hiển thị phần bullet.
+
+        Nâng ``KeyError`` nếu ``profile_id`` chưa tồn tại.
+        """
+        profile = self._profiles.get(profile_id)
+        if profile is None:
+            raise KeyError(f"Provider_Profile '{profile_id}' không tồn tại")
+
+        masked_keys: list[MaskedKeyView] = []
+        for entry in profile.keys:
+            plaintext: str | None = None
+            try:
+                # Giải mã chỉ trong bộ nhớ server để suy ra 4 ký tự cuối (R9.5).
+                plaintext = self._secret_store.decrypt_in_memory(entry.key_id)
+            except KeyError:
+                plaintext = None
+            masked_keys.append(
+                MaskedKeyView(
+                    key_id=entry.key_id,
+                    masked_value=_mask_key_value(plaintext),
+                )
+            )
+            # KHÔNG log plaintext (R9.4).
+
+        return ProviderProfileView(
+            profile_id=profile.profile_id,
+            provider_type=profile.provider_type,
+            base_url=profile.base_url,
+            keys=masked_keys,
+        )
